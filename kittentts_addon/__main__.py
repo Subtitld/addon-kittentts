@@ -14,14 +14,13 @@ What this add-on is
 -------------------
 Offline text-to-speech with KittenML's KittenTTS 2, in 16 languages at
 24 kHz: in 115 built-in voices, or in the speaker's own voice, cloned from the
-clip Subtitld cuts from the video. Serves `tts.synthesize`. KittenML's C++
-runtime does the synthesis, and this add-on's kitten-ref prepares cloned voices
-(engine.py). The model, about 1.6 GB, downloads on the first line, and the
-reference encoder, 540 MB, on the first cloned line (download.py); after that
-nothing leaves the machine.
+clip Subtitld cuts from the video and its transcript. Serves
+`tts.synthesize`. audio.cpp runs the whole model (engine.py). The model, as
+audio.cpp's GGUF, 2.2 GB, downloads on the first line (download.py); after
+that nothing leaves the machine.
 
 The weights are KittenML's, under the Stellon Labs Community License, and are
-downloaded from KittenML's repository, never shipped with the add-on.
+downloaded, never shipped with the add-on.
 
 Wire format
 -----------
@@ -31,13 +30,13 @@ the host prefixes with `[addon:kittentts]` and surfaces.
 Options (the host sets them from Configure as KITTENTTS_<KEY>)
 --------------------------------------------------------------
 preset: `stable` or `expressive`; threads: 0 for automatic; voice_ref_audio
-and voice_ref_text: a clone reference to fall back on; skip_ref_text: clone the
-timbre only.
+and voice_ref_text: a clone reference, with its transcript, to fall back on.
 
 Limits
 ------
-One line at a time. A cancel kills the line's process, or stops the download
-(which resumes on the next request).
+One line at a time. A cancel stops a line before or after audio.cpp speaks
+it (not halfway), or stops the download (which resumes on the next request).
+Cloning needs the reference clip's transcript.
 """
 
 from __future__ import annotations
@@ -47,7 +46,6 @@ import json
 import logging
 import os
 import platform
-import subprocess
 import sys
 import threading
 import time
@@ -172,7 +170,6 @@ def _options() -> dict:
         'threads': threads,
         'voice_ref_audio': _env('KITTENTTS_VOICE_REF_AUDIO'),
         'voice_ref_text': ' '.join(_env('KITTENTTS_VOICE_REF_TEXT').split()),
-        'skip_ref_text': _env('KITTENTTS_SKIP_REF_TEXT').lower() in ('1', 'true', 'yes', 'on'),
     }
 
 
@@ -223,12 +220,7 @@ def _ensure_files(state: _Request, clone: bool) -> None:
     if not todo:
         return
     total = sum(pin['size'] for pin in todo)
-    if any(pin is engine.pins()['files']['model'] for pin in todo):
-        what = 'the KittenTTS 2 model'
-    elif any(pin is engine.pins()['ref_encoder'] for pin in todo):
-        what = 'the reference encoder, for cloning'
-    else:
-        what = 'the model files'
+    what = 'the KittenTTS 2 model'
     message = f'Downloading {what} ({_megabytes(total)})...'
     _emit_progress(state.req_id, 0.0, message)
     last = [0.0]
@@ -242,6 +234,8 @@ def _ensure_files(state: _Request, clone: bool) -> None:
     started = time.monotonic()
     download.ensure(pins, engine.pins()['repo'], engine.revision(), progress, state.cancel.is_set)
     log.info('downloaded %s in %.1fs', _megabytes(total), time.monotonic() - started)
+    for folder in engine.retire_old_files():
+        log.info('removed %s, which earlier versions of the add-on downloaded', folder)
 
 
 def _clone_reference(params: dict, options: dict) -> tuple[str, str]:
@@ -296,19 +290,13 @@ def _handle_synthesize(state: _Request, params: dict) -> None:
             _ensure_files(state, clone)
             if state.cancel.is_set():
                 raise download.Cancelled()
-            if clone:
-                _emit_progress(req_id, 0.87, "Preparing the speaker's voice...")
-                voice_file = engine.clone_voice_file(Path(reference), threads, state.cancel)
-                use_reference = bool(transcript) and not options['skip_ref_text']
-            else:
-                voice_file = engine.builtin_voice_file(voice_id)
-                transcript, use_reference = None, True
-            _emit_progress(req_id, 0.9, 'Speaking...')
-            log.info('synthesize %s: voice=%s language=%s seed=%d preset=%s threads=%d reference=%s chars=%d',
-                     req_id, voice_id, language, seed, options['preset'], threads,
-                     'yes' if use_reference else 'timbre only', len(text))
-            speech = engine.synthesize(text, voice_file, Path(output_path), transcript=transcript,
-                                       use_reference=use_reference, normalize=language == 'en',
+            _emit_progress(req_id, 0.87, 'Loading KittenTTS 2...' if engine._loaded is None else 'Speaking...')
+            log.info('synthesize %s: voice=%s language=%s seed=%d preset=%s threads=%d chars=%d',
+                     req_id, voice_id, language, seed, options['preset'], threads, len(text))
+            speech = engine.synthesize(text, Path(output_path),
+                                       voice=None if clone else voice_id,
+                                       reference=Path(reference) if clone else None,
+                                       transcript=transcript if clone else None,
                                        seed=seed, preset=options['preset'], threads=threads,
                                        cancel=state.cancel)
         log.info('synthesize %s: %.2fs of audio in %.2fs', req_id, speech.duration_sec, speech.seconds)
@@ -471,35 +459,42 @@ def _stop_workers(budget_sec: float = 3.5) -> bool:
 def _self_test() -> int:
     """Check what the frozen bundle needs, without the network or a model.
 
-    Both programs must be in the bundle and start (kitten-ref loads LibTorch to
-    print its version), the English grammars must be there, and the TLS and
-    hashing modules the downloads use.
+    audio.cpp must load with KittenTTS 2 in it, a reference clip must read,
+    and the TLS and hashing modules the downloads use must be there.
     """
+    import array
     import hashlib
+    import math
     import ssl
+    import tempfile
+    import wave
 
-    report: dict = {'version': ADDON_VERSION}
-    ok = True
-    for name in ('kitten-tts', 'kitten-ref'):
-        binary = engine.binary_path(name)
-        try:
-            engine.ensure_executable(binary)
-            done = subprocess.run([str(binary), '--version' if name == 'kitten-ref' else '--help'],
-                                  capture_output=True, text=True, timeout=120, env=engine.child_env())
-            first = (done.stdout or done.stderr).strip().splitlines()[:1]
-            report[name] = first[0] if first else f'exit {done.returncode}'
-            ok = ok and done.returncode == 0 and bool(first)
-        except (OSError, subprocess.SubprocessError, engine.EngineError) as exc:
-            report[name] = f'{type(exc).__name__}: {exc}'
-            ok = False
-    report['text_data'] = (engine.text_data_dir() / 'en' / 'tagger.fst').is_file()
-    report['voices'] = len(voices.BUILT_IN)
-    report['openssl'] = ssl.OPENSSL_VERSION
-    report['sha256'] = hashlib.sha256(b'').hexdigest()[:8]
-    report['ca_bundle'] = os.environ.get('SSL_CERT_FILE', '')
-    report['ok'] = ok and report['text_data']
+    families = engine.families()
+    if 'kitten_tts2' not in families:
+        raise SystemExit(f'audio.cpp has no kitten_tts2 family, only {families}')
+    with tempfile.TemporaryDirectory() as tmp:
+        clip = Path(tmp) / 'tone.wav'
+        pcm = array.array('h', (int(9000 * math.sin(2 * math.pi * 220 * i / 16000)) for i in range(16000)))
+        with wave.open(str(clip), 'wb') as out:
+            out.setnchannels(1)
+            out.setsampwidth(2)
+            out.setframerate(16000)
+            out.writeframes(pcm.tobytes())
+        frames = engine.reference_samples(clip).frames
+    report = {
+        'ok': True,
+        'version': ADDON_VERSION,
+        'runtime': engine.runtime_version(),
+        'families': families,
+        'threads': engine.default_threads(),
+        'frames': frames,
+        'voices': len(voices.BUILT_IN),
+        'openssl': ssl.OPENSSL_VERSION,
+        'sha256': hashlib.sha256(b'').hexdigest()[:8],
+        'ca_bundle': os.environ.get('SSL_CERT_FILE', ''),
+    }
     print(json.dumps(report), file=sys.__stdout__, flush=True)
-    return 0 if report['ok'] else 1
+    return 0
 
 
 def main() -> int:
@@ -517,10 +512,6 @@ def main() -> int:
     _claim_protocol_stdio()
     log.info('kittentts-addon %s on %s %s, python %s',
              ADDON_VERSION, platform.system(), platform.machine(), platform.python_version())
-    if not engine.binary_path().is_file():
-        # Not fatal: better to appear in the engine list and fail the first
-        # request with a clear message than to vanish from the UI.
-        log.warning('the kitten-tts program is missing: %s', engine.binary_path())
 
     _send_hello()
     rc = 1
@@ -532,7 +523,15 @@ def main() -> int:
         log.exception('main loop crashed')
         rc = 1
     finally:
-        _stop_workers()
+        stopped = _stop_workers()
+    if not stopped:
+        # A worker is still inside audio.cpp (a line, or loading the model).
+        # Normal teardown could free what it is using, so leave without it.
+        log.warning('a synthesis is still running; exiting without cleanup')
+        try:
+            sys.stderr.flush()
+        finally:
+            os._exit(rc)
     return rc
 
 

@@ -1,14 +1,17 @@
-"""engine.py without the real programs: files it writes, audio it reads, processes it runs.
+"""engine.py: the clip it reads, the audio it writes, and audio.cpp as tools/build_native.py builds it.
 
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
+
+The tests that load audio.cpp need build/assets/audiocpp/ (run
+tools/build_native.py first). The tests marked `weights` also need the
+model: KITTENTTS_TEST_MODEL names the GGUF file (local runs only, 2.2 GB).
 """
 
 from __future__ import annotations
 
 import array
-import json
-import struct
+import os
 import sys
 import threading
 import wave
@@ -21,14 +24,8 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from kittentts_addon import download, engine  # noqa: E402
 
-
-def _float_wav(path: Path, samples: list[float], rate: int = 24000) -> None:
-    data = struct.pack(f'<{len(samples)}f', *samples)
-    fmt = struct.pack('<HHIIHH', 3, 1, rate, rate * 4, 4, 32)
-    path.write_bytes(b'RIFF' + struct.pack('<I', 4 + 8 + len(fmt) + 8 + len(data)) + b'WAVE'
-                     + b'fmt ' + struct.pack('<I', len(fmt)) + fmt
-                     + b'LIST' + struct.pack('<I', 4) + b'INFO'   # a chunk to skip
-                     + b'data' + struct.pack('<I', len(data)) + data)
+MODEL = (os.environ.get('KITTENTTS_TEST_MODEL') or '').strip()
+needs_model = pytest.mark.skipif(not MODEL, reason='KITTENTTS_TEST_MODEL is not set')
 
 
 def _pcm_wav(path: Path, rate: int, channels: int = 1, seconds: float = 1.0) -> None:
@@ -40,131 +37,109 @@ def _pcm_wav(path: Path, rate: int, channels: int = 1, seconds: float = 1.0) -> 
         out.writeframes(array.array('h', [(i * 37) % 2000 - 1000 for i in range(frames * channels)]).tobytes())
 
 
-def test_reads_float_wav_and_writes_16_bit(tmp_path):
-    raw, out = tmp_path / 'raw.wav', tmp_path / 'out.wav'
-    _float_wav(raw, [0.0, 0.5, -0.5, 1.5, -2.0])
-    samples, rate = engine.read_float_wav(raw)
-    assert rate == 24000 and list(samples) == [0.0, 0.5, -0.5, 1.5, -2.0]
-    engine.write_pcm16(out, samples, rate)
-    with wave.open(str(out), 'rb') as wav:
-        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)
-        values = array.array('h', wav.readframes(5))
-    assert list(values) == [0, 16383, -16383, 32767, -32767]  # clipped, not wrapped
-
-
-def test_silence_around_the_speech_is_trimmed():
+def test_writes_16_bit_and_trims_silence(tmp_path):
     rate = 1000
-    speech = [0.5 if i % 2 else -0.5 for i in range(300)]
-    samples = array.array('f', [0.0001] * 1200 + speech + [0.0] * 900)
+    samples = array.array('f', [0.0] * 500 + [0.5, -0.5] * 100 + [0.0] * 500)
     trimmed = engine.trim_silence(samples, rate, keep_sec=0.08)
-    assert 300 + 2 * 80 <= len(trimmed) <= 300 + 2 * 80 + 2 * 20
-    assert max(abs(x) for x in trimmed[:60]) < 0.01 and max(abs(x) for x in trimmed[-60:]) < 0.01
+    assert 200 <= len(trimmed) <= 200 + 2 * 80 + 2 * 20
     assert list(engine.trim_silence(array.array('f', [0.0] * 50), rate)) == [0.0] * 50
+    out = tmp_path / 'out.wav'
+    engine.write_pcm16(out, array.array('f', [0.0, 0.5, -0.5, 1.5, -2.0]), 24000)
+    with wave.open(str(out)) as clip:
+        assert (clip.getframerate(), clip.getsampwidth(), clip.getnchannels()) == (24000, 2, 1)
+        assert list(array.array('h', clip.readframes(5))) == [0, 16383, -16383, 32767, -32767]
 
 
-def test_a_subtitld_clip_is_read_without_ffmpeg(tmp_path, monkeypatch):
+def test_reads_subtitlds_own_clips_without_ffmpeg(tmp_path, monkeypatch):
     clip = tmp_path / 'clip.wav'
     _pcm_wav(clip, 16000)
     monkeypatch.setattr(engine, '_find_ffmpeg', lambda: None)
-    pcm = engine.reference_pcm(clip)
-    with wave.open(str(clip), 'rb') as wav:
-        assert pcm == wav.readframes(wav.getnframes())
+    read = engine.reference_samples(clip)
+    assert (read.frames, read.rate, read.channels) == (16000, 16000, 1)
+    assert read.samples[1] == pytest.approx((37 % 2000 - 1000) / 32768)
+    # Any 16-bit WAV, as it is: audio.cpp resamples and mixes down itself.
+    stereo = tmp_path / 'stereo.wav'
+    _pcm_wav(stereo, 44100, channels=2)
+    read = engine.reference_samples(stereo)
+    assert (read.frames, read.rate, read.channels) == (44100, 44100, 2)
 
 
-def test_other_audio_needs_ffmpeg(tmp_path, monkeypatch):
-    clip = tmp_path / 'clip.wav'
-    _pcm_wav(clip, 44100, channels=2)
+def test_other_clips_need_ffmpeg_and_short_ones_are_refused(tmp_path, monkeypatch):
+    clip = tmp_path / 'clip.mp3'
+    clip.write_bytes(b'ID3 not a wav')
     monkeypatch.setattr(engine, '_find_ffmpeg', lambda: None)
     with pytest.raises(engine.UnreadableReference, match='ffmpeg'):
-        engine.reference_pcm(clip)
+        engine.reference_samples(clip)
+    short = tmp_path / 'short.wav'
+    _pcm_wav(short, 16000, seconds=0.2)
+    with pytest.raises(engine.UnreadableReference, match='half a second'):
+        engine.reference_samples(short)
 
 
-def _seed_revision(root: Path, voices: dict) -> None:
-    rev = root / 'kittentts' / engine.revision()
-    (rev / 'cpp' / 'default').mkdir(parents=True)
-    (rev / 'upstream-config.json').write_text(json.dumps({'type': 'KITTEN2', 'default_voice': 'Bruno'}))
-    (rev / 'cpp' / 'default' / 'voices.json').write_text(json.dumps(voices))
+def test_a_clone_needs_its_transcript(tmp_path):
+    clip = tmp_path / 'clip.wav'
+    _pcm_wav(clip, 16000)
+    with pytest.raises(engine.UnreadableReference, match='transcript'):
+        engine.synthesize('Hello.', tmp_path / 'out.wav', reference=clip, transcript='  ')
 
 
-def test_built_in_voices_are_split_once(tmp_path, monkeypatch):
+def test_the_model_goes_to_the_hosts_model_cache_and_the_old_files_go(monkeypatch, tmp_path):
     monkeypatch.setenv('SUBTITLD_MODELS_DIR', str(tmp_path))
-    _seed_revision(tmp_path, {'Bruno': {'transcript': 'hi', 'speaker': [1]}, 'Luna': {'transcript': 'yo'}})
-    path = engine.builtin_voice_file('Luna')
-    assert json.loads(path.read_text()) == {'transcript': 'yo'}
-    big = tmp_path / 'kittentts' / engine.revision() / 'cpp' / 'default' / 'voices.json'
-    big.write_text('not read again')
-    assert json.loads(engine.builtin_voice_file('Bruno').read_text())['speaker'] == [1]
-    with pytest.raises(engine.EngineError, match='Nobody'):
-        (path.parent / '.split-ok').unlink()
-        big.write_text(json.dumps({'Bruno': {}}))
-        engine.builtin_voice_file('Nobody')
+    assert engine.model_path() == tmp_path / 'kittentts' / engine.revision() / 'KittenTTS2-GGUF' / \
+        'kitten-tts2-20261021-tq2_1.gguf'
+    assert engine.base_pins() == [engine.pins()['files']['model']] and engine.clone_pins() == []
+    for name in engine.OLD_FOLDERS:
+        (tmp_path / 'kittentts' / name).mkdir(parents=True)
+        (tmp_path / 'kittentts' / name / 'x').write_bytes(b'x')
+    engine.model_path().parent.mkdir(parents=True)
+    assert sorted(p.name for p in engine.retire_old_files()) == sorted(engine.OLD_FOLDERS)
+    assert engine.model_path().parent.is_dir() and engine.retire_old_files() == []
+    assert download.cache_root() == tmp_path / 'kittentts'
 
 
-def test_the_run_config_names_the_downloaded_files_and_one_voice(tmp_path, monkeypatch):
-    monkeypatch.setenv('SUBTITLD_MODELS_DIR', str(tmp_path))
-    _seed_revision(tmp_path, {})
-    voice = tmp_path / 'voice.json'
-    voice.write_text(json.dumps({'reference_tokens': [1, 2], 'speaker': [0.5]}))
-    engine._write_run_files(voice, 'Words of the clip.')
-    root = tmp_path / 'kittentts' / engine.revision()
-    config = json.loads((root / 'config.json').read_text())
-    files = engine.pins()['files']
-    assert config['type'] == 'KITTEN2'
-    assert config['cpp']['gguf'] == {'file': files['model']['path'], 'size': files['model']['size']}
-    default = config['cpp']['decoders']['default']
-    assert default['torchscript']['file'] == files['decoder']['path']
-    assert default['voices']['file'] == 'run/voice.json'
-    written = root / 'run' / 'voice.json'
-    assert default['voices']['size'] == written.stat().st_size
-    assert json.loads(written.read_text()) == {
-        engine.VOICE_NAME: {'reference_tokens': [1, 2], 'speaker': [0.5], 'transcript': 'Words of the clip.'}}
-
-
-def _fake_program(tmp_path: Path, body: str) -> Path:
-    script = tmp_path / 'fake.py'
-    script.write_text(body)
-    return script
-
-
-def test_a_failing_program_reports_its_last_lines(tmp_path):
-    script = _fake_program(tmp_path, 'import sys\nprint("llama_model_loader: noise", file=sys.stderr)\n'
-                                     'print("kitten-tts: unknown voice: Nobody", file=sys.stderr)\nsys.exit(1)\n')
-    with pytest.raises(engine.EngineError, match='unknown voice: Nobody') as caught:
-        engine._run([sys.executable, str(script)], threading.Event(), 'kitten-tts')
-    assert 'llama_model_loader' not in str(caught.value)
-
-
-def test_a_cancel_kills_the_program(tmp_path):
-    script = _fake_program(tmp_path, 'import time\ntime.sleep(60)\n')
-    cancel = threading.Event()
-    threading.Timer(0.3, cancel.set).start()
-    with pytest.raises(download.Cancelled):
-        engine._run([sys.executable, str(script)], cancel, 'kitten-tts')
-
-
-@pytest.mark.skipif(sys.platform == 'win32', reason='POSIX signal')
-def test_an_illegal_instruction_names_the_cpu_requirement(tmp_path):
-    script = _fake_program(tmp_path, 'import os, signal\nos.kill(os.getpid(), signal.SIGILL)\n')
-    with pytest.raises(engine.UnsupportedCPU, match='AVX2'):
-        engine._run([sys.executable, str(script)], threading.Event(), 'kitten-tts')
-
-
-def test_a_line_is_finished_only_when_every_chunk_stopped(tmp_path):
-    report = tmp_path / 'report.json'
-    assert not engine.finished(report)
-    report.write_text(json.dumps({'chunks': [{'terminated': True}, {'terminated': False}]}))
-    assert not engine.finished(report)
-    report.write_text(json.dumps({'chunks': [{'terminated': True}]}))
-    assert engine.finished(report)
-    report.write_text(json.dumps({'chunks': []}))
-    assert not engine.finished(report)
-
-
-def test_the_token_budget_follows_the_text():
-    assert engine.max_tokens('Hi.') == 250
-    assert engine.max_tokens('x' * 100) == 600
-    assert engine.max_tokens('x' * 5000) == 1000
-
-
-def test_default_threads_is_between_one_and_eight():
+def test_threads():
     assert 1 <= engine.default_threads() <= 8
+
+
+needs_library = pytest.mark.skipif(
+    not (engine.runtime_dir() / engine.LIBRARY.get(sys.platform, engine.LIBRARY['linux'])).is_file(),
+    reason='no audio.cpp; run tools/build_native.py')
+
+
+@needs_library
+def test_the_library_has_kitten_tts2():
+    engine.load_library()
+    assert engine.runtime_version().startswith('audio.cpp 0.9.5 (C ABI 0.')
+    assert 'kitten_tts2' in engine.families()
+
+
+def test_a_missing_library_is_reported(monkeypatch, tmp_path):
+    monkeypatch.setattr(engine, '_lib', None)
+    monkeypatch.setenv('KITTENTTS_AUDIOCPP_DIR', str(tmp_path))
+    with pytest.raises(engine.EngineError, match='missing'):
+        engine.load_library()
+
+
+@pytest.mark.weights
+@needs_model
+def test_speaks_a_built_in_voice_and_clones_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine, 'model_path', lambda: Path(MODEL))
+    out = tmp_path / 'line.wav'
+    speech = engine.synthesize('We leave at dawn.', out, voice='Bruno', seed=3)
+    assert speech.sample_rate == 24000 and 0.6 < speech.duration_sec < 4
+    clone = tmp_path / 'clone.wav'
+    ref = tmp_path / 'ref.wav'
+    with wave.open(str(out)) as line:
+        pcm = array.array('h', line.readframes(line.getnframes()))
+    with wave.open(str(ref), 'wb') as clip:  # down to 16 kHz by dropping every third sample
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(16000)
+        clip.writeframes(array.array('h', (s for i, s in enumerate(pcm) if i % 3 != 2)).tobytes())
+    speech = engine.synthesize('Still here.', clone, reference=ref, transcript='We leave at dawn.', seed=3)
+    assert speech.duration_sec > 0.3
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(engine.Cancelled):
+        engine.synthesize('Never spoken.', tmp_path / 'never.wav', voice='Bruno', cancel=cancel)
+    assert not (tmp_path / 'never.wav').exists()

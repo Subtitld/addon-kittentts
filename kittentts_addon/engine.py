@@ -1,36 +1,42 @@
-"""Run kitten-tts and kitten-ref on local files only.
+"""KittenTTS 2 for the add-on: the model file, audio.cpp, and a line spoken.
 
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
 
-The programs
-------------
-`kitten-tts` is KittenML's C++ runtime for KittenTTS 2 (kitten-tts-2-cpp, MIT):
-a llama.cpp language model writes speech tokens, a TorchScript decoder turns
-them into 24 kHz audio. `kitten-ref` is this add-on's own (native/): it turns a
-clone reference clip into a voice, with ref_encoder.pt. Both are in the archive
-with the LibTorch they link (tools/build_native.py). One process runs per line,
-so a cancel kills it and nothing is held between lines.
+Runtime
+-------
+Speech is made by audio.cpp (Apache-2.0), a ggml runtime that runs all of
+KittenTTS 2 natively (the Qwen3 language model, the S3 decoder, HiFT, and the
+speaker encoders for cloning), through its C API with ctypes:
+build/assets/audiocpp/ from source, `audiocpp/` inside the frozen bundle.
+tools/build_native.py builds it with only KittenTTS 2 in. The model is loaded
+once and kept for every line. A cancel stops a line between lines: audio.cpp
+gives no way to stop one halfway.
 
-Local files only
-----------------
-kitten-tts is pointed at a folder of downloaded files (`--assets`, `--offline`):
-it is never handed a URL. That folder is the revision's cache folder, whose
-config.json the add-on writes itself: upstream's config, with a manifest naming
-the downloaded model and decoder, and `run/voice.json`, rewritten for each line
-with the one voice the line needs. The built-in voices come split out of
-upstream's 97 MB voices.json once, so a line reads one voice, not all of them.
+Model
+-----
+KittenTTS 2 as audio.cpp's GGUF, its language model in ternary (TQ2_1), with
+the decoder, the speaker encoders and 124 prepared voices inside: 2.2 GB,
+fetched on the first line (download.py) at a pinned revision of audio.cpp's
+model repository, checked against its sha256. The weights are KittenML's,
+under the Stellon Labs Community License. The files earlier versions
+downloaded (KittenML's checkpoint and the reference encoder) are removed once
+the new one checks out.
+
+Cloning
+-------
+A cloned line hands audio.cpp the speaker's clip, as float samples, and its
+transcript, which audio.cpp requires.
 """
 
 from __future__ import annotations
 
 import array
-import hashlib
+import ctypes
 import json
 import logging
 import os
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
@@ -44,30 +50,29 @@ from kittentts_addon import download
 
 log = logging.getLogger('kittentts_addon.engine')
 
-_PINS_FILE = Path(__file__).resolve().parent / 'pins.json'
+_PACKAGE = Path(__file__).resolve().parent
+_PINS_FILE = _PACKAGE / 'pins.json'
 _pins: dict | None = None
 
 SAMPLE_RATE = 24000
 REFERENCE_RATE = 16000
-VOICE_NAME = 'Line'   # the one voice in run/voice.json
+HAIKU = sys.platform.startswith('haiku')
 
-# How the process ends when the CPU lacks an instruction the build uses.
-# The x86-64 builds need AVX2, FMA and F16C (x86-64-v3): Intel since 2013
-# (Haswell), AMD since 2015 (Excavator), but not every Celeron, Pentium or Atom.
-_SIGILL = -4
-_STATUS_ILLEGAL_INSTRUCTION = 0xC000001D
+# What earlier versions downloaded into the model cache: KittenML's checkpoint
+# at this revision, and the reference encoder.
+OLD_REVISION = 'c93cb7c271baa51d9ae8204d5277988906f235a2'
+OLD_FOLDERS = (OLD_REVISION, 'ref-encoder')
 
 
 class EngineError(Exception):
-    """A program failed; the message says why."""
-
-
-class UnsupportedCPU(EngineError):
-    """The build needs instructions this CPU lacks."""
+    """audio.cpp failed, or could not be loaded; the message says why."""
 
 
 class UnreadableReference(EngineError):
     """The clone reference is not audio this add-on can read."""
+
+
+Cancelled = download.Cancelled
 
 
 def pins() -> dict:
@@ -82,96 +87,33 @@ def revision() -> str:
 
 
 def base_pins() -> list[dict]:
-    """What every line needs: the model, the decoder, the voices, the config, the licence."""
-    files = pins()['files']
-    return [files[k] for k in ('config', 'licence', 'voices', 'decoder', 'model')]
+    return [pins()['files']['model']]
 
 
 def clone_pins() -> list[dict]:
-    """What a clone needs on top: the speaker head and the reference encoder."""
-    return [pins()['files']['spk_proj'], pins()['ref_encoder']]
+    """Nothing more to download for cloning: the speaker encoders are in the model."""
+    return []
 
 
-def _path(key: str) -> Path:
-    return download.local_path(pins()['files'][key], revision())
+def model_path() -> Path:
+    return download.local_path(pins()['files']['model'], revision())
 
 
-def revision_root() -> Path:
-    return download.cache_root() / revision()
+def retire_old_files() -> list[Path]:
+    """Remove what earlier versions downloaded. Returns what went."""
+    root = download.cache_root()
+    removed = []
+    for name in OLD_FOLDERS:
+        folder = root / name
+        if folder.is_dir():
+            shutil.rmtree(folder, ignore_errors=True)
+            removed.append(folder)
+    return removed
 
 
 # ---------------------------------------------------------------------------
-# The programs
+# Threads
 # ---------------------------------------------------------------------------
-def _exe(name: str) -> str:
-    return name + ('.exe' if sys.platform == 'win32' else '')
-
-
-def assets_dir() -> Path:
-    """$KITTENTTS_ASSETS, else the archive's assets/, else build/assets/ in a source tree."""
-    override = (os.environ.get('KITTENTTS_ASSETS') or '').strip()
-    if override:
-        return Path(os.path.expanduser(override))
-    bundled = getattr(sys, '_MEIPASS', None)  # PyInstaller onedir: the `_internal` folder
-    if bundled:
-        return Path(bundled) / 'assets'
-    return Path(__file__).resolve().parent.parent / 'build' / 'assets'
-
-
-def binary_path(name: str = 'kitten-tts') -> Path:
-    return assets_dir() / _exe(name)
-
-
-def text_data_dir() -> Path:
-    return assets_dir() / 'text-data'
-
-
-def ensure_executable(binary: Path) -> None:
-    """Make a program runnable.
-
-    Subtitld installs an add-on with ZipFile.extractall, which drops permission
-    bits, and then marks only the manifest's `executable` as runnable. The
-    add-on's install folder is the user's own, so the bit can be set here.
-    """
-    if sys.platform == 'win32' or os.access(binary, os.X_OK):
-        return
-    try:
-        binary.chmod(binary.stat().st_mode | 0o111)
-    except OSError as exc:
-        raise EngineError(f'Cannot make {binary} executable: {exc}. Reinstall the add-on.') from exc
-
-
-def _no_window_startupinfo():
-    """Keep a console window from flashing on Windows GUI hosts."""
-    if sys.platform != 'win32':
-        return None
-    si = subprocess.STARTUPINFO()  # type: ignore[attr-defined]
-    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW  # type: ignore[attr-defined]
-    si.wShowWindow = subprocess.SW_HIDE  # type: ignore[attr-defined]
-    return si
-
-
-def child_env() -> dict:
-    """The environment for kitten-tts, kitten-ref and ffmpeg.
-
-    The frozen Linux bootloader prepends the bundle's `_internal/` to
-    LD_LIBRARY_PATH; the programs find their LibTorch through their own rpath
-    and must load the system's C++ runtime, so the host's value is restored
-    (PyInstaller keeps it in LD_LIBRARY_PATH_ORIG).
-    """
-    env = dict(os.environ)
-    if getattr(sys, 'frozen', False) and sys.platform.startswith('linux'):
-        original = env.pop('LD_LIBRARY_PATH_ORIG', None)
-        if original is not None:
-            env['LD_LIBRARY_PATH'] = original
-        else:
-            env.pop('LD_LIBRARY_PATH', None)
-    for name in ('HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN', 'HF_TOKEN_PATH'):
-        env.pop(name, None)
-    env['HF_HUB_OFFLINE'] = '1'
-    return env
-
-
 def _cpu_list(text: str) -> list[int]:
     cpus: list[int] = []
     for part in text.strip().split(','):
@@ -215,74 +157,6 @@ def default_threads() -> int:
     return max(1, min(8, cores))
 
 
-def _illegal_instruction(returncode: int) -> bool:
-    return returncode == _SIGILL or (sys.platform == 'win32'
-                                     and returncode & 0xFFFFFFFF == _STATUS_ILLEGAL_INSTRUCTION)
-
-
-def _run(cmd: list[str], cancel: threading.Event, what: str) -> list[str]:
-    """Run a program to the end, or kill it on cancel; raise EngineError on failure.
-
-    Returns the program's own messages (its last lines, without llama.cpp's
-    loading chatter), for the log.
-    """
-    binary = Path(cmd[0])
-    if not binary.is_file():
-        raise EngineError(f'{binary.name} is missing from the add-on ({binary}). Reinstall the add-on.')
-    ensure_executable(binary)
-    with tempfile.TemporaryFile() as errors:
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
-                                env=child_env(), startupinfo=_no_window_startupinfo())
-        while True:
-            try:
-                returncode = proc.wait(timeout=0.1)
-                break
-            except subprocess.TimeoutExpired:
-                if cancel.is_set():
-                    proc.kill()
-                    proc.wait()
-                    raise download.Cancelled()
-        errors.seek(0)
-        lines = [line for line in errors.read().decode('utf-8', 'replace').splitlines()
-                 if line.strip() and not line.startswith(('llama_', 'load', 'print_info'))]
-        if returncode != 0:
-            if _illegal_instruction(returncode):
-                raise UnsupportedCPU(
-                    'This processor lacks the AVX2, FMA and F16C instructions KittenTTS needs '
-                    '(Intel processors since 2013, AMD since 2015, but not every Celeron, '
-                    'Pentium or Atom). Pick another voice engine.')
-            tail = ' / '.join(lines[-4:])
-            raise EngineError(f'{what} failed (exit {returncode}): {tail or "no output"}')
-    return lines[-8:]
-
-
-# ---------------------------------------------------------------------------
-# Voices
-# ---------------------------------------------------------------------------
-def builtin_voice_file(name: str) -> Path:
-    """One built-in voice as its own JSON file, split out of voices.json on first use."""
-    folder = revision_root() / 'voices'
-    target = folder / f'{name}.json'
-    stamp = folder / '.split-ok'
-    want = pins()['files']['voices']['sha256']
-    try:
-        if stamp.read_text(encoding='ascii').strip() == want and target.is_file():
-            return target
-    except OSError:
-        pass
-    started = time.monotonic()
-    every = json.loads(_path('voices').read_text(encoding='utf-8'))
-    folder.mkdir(parents=True, exist_ok=True)
-    for voice, entry in every.items():
-        scratch = folder / f'{voice}.json.tmp'
-        scratch.write_text(json.dumps(entry, separators=(',', ':')), encoding='utf-8')
-        os.replace(scratch, folder / f'{voice}.json')
-    stamp.write_text(want + '\n', encoding='ascii')
-    log.info('split %d built-in voices in %.1fs', len(every), time.monotonic() - started)
-    if not target.is_file():
-        raise EngineError(f'The voice {name} is not in KittenTTS 2 at revision {revision()[:12]}.')
-    return target
-
 
 def _find_ffmpeg() -> str | None:
     for candidate in ((os.environ.get('SUBTITLD_FFMPEG_EXECUTABLE') or '').strip(),
@@ -292,134 +166,321 @@ def _find_ffmpeg() -> str | None:
     return shutil.which('ffmpeg')
 
 
-def reference_pcm(path: Path) -> bytes:
-    """The clip as 16-bit mono PCM at 16 kHz, the encoder's input.
 
-    Subtitld's own clips are already that, and are read with the standard
-    library. Anything else goes through ffmpeg.
-    """
+
+# ---------------------------------------------------------------------------
+# The clone reference
+# ---------------------------------------------------------------------------
+# Haiku's fork() fails once a model has run (it reserves room to copy what it
+# wrote), and its posix_spawn forks too as soon as it has file actions to
+# carry out. So on Haiku a shell is spawned with none, sets up ffmpeg's
+# files itself and becomes ffmpeg.
+_HAIKU_SCRIPT = 'err=$1; shift; exec "$@" </dev/null >/dev/null 2>"$err"'
+
+
+def _run_ffmpeg(cmd: list[str]) -> tuple[int, str]:
+    """Run ffmpeg to the end: its exit code and the end of what it wrote on stderr."""
+    if HAIKU:
+        with tempfile.TemporaryDirectory(prefix='ffmpeg-') as folder:
+            err = os.path.join(folder, 'errors.txt')
+            pid = os.posix_spawn('/bin/sh', ['sh', '-c', _HAIKU_SCRIPT, 'sh', err, *cmd], os.environ)
+            _, status = os.waitpid(pid, 0)
+            with open(err, encoding='utf-8', errors='replace') as f:
+                return os.waitstatus_to_exitcode(status), f.read()
+    startupinfo = None
+    if sys.platform == 'win32':
+        startupinfo = subprocess.STARTUPINFO()
+        startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, startupinfo=startupinfo)
+    return done.returncode, done.stderr.decode('utf-8', 'replace')
+
+
+@dataclass
+class Clip:
+    samples: array.array   # float32, channels interleaved
+    rate: int
+    channels: int
+
+    @property
+    def frames(self) -> int:
+        return len(self.samples) // self.channels
+
+
+def reference_samples(path: Path) -> Clip:
+    """The clip as float samples. audio.cpp resamples and mixes it down itself,
+    so a 16-bit PCM WAV (Subtitld's own clips are) is read as it is, with the
+    standard library. Anything else goes through ffmpeg, to 16 kHz mono."""
+    clip = None
     try:
-        with wave.open(str(path), 'rb') as clip:
-            if (clip.getframerate(), clip.getsampwidth(), clip.getnchannels()) == (REFERENCE_RATE, 2, 1):
-                data = clip.readframes(clip.getnframes())
+        with wave.open(str(path), 'rb') as wav:
+            if wav.getsampwidth() == 2 and wav.getnchannels() in (1, 2):
+                pcm = array.array('h', wav.readframes(wav.getnframes()))
                 if sys.byteorder == 'big':
-                    samples = array.array('h', data)
-                    samples.byteswap()
-                    data = samples.tobytes()
-                return data
+                    pcm.byteswap()
+                clip = (pcm, wav.getframerate(), wav.getnchannels())
     except (wave.Error, EOFError, OSError):
         pass
-    ffmpeg = _find_ffmpeg()
-    if not ffmpeg:
-        raise UnreadableReference(f'The reference {path.name} is not 16 kHz mono 16-bit WAV, and no ffmpeg '
-                                  f'was found to convert it. Use such a WAV file.')
-    cmd = [ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-i', str(path),
-           '-vn', '-ac', '1', '-ar', str(REFERENCE_RATE), '-f', 's16le', '-c:a', 'pcm_s16le', '-']
-    done = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, env=child_env(),
-                          startupinfo=_no_window_startupinfo())
-    if done.returncode != 0 or not done.stdout:
-        tail = ' / '.join(done.stderr.decode('utf-8', 'replace').strip().splitlines()[-3:])
-        raise UnreadableReference(f'Could not read the reference {path.name}: {tail or "no audio"}')
-    return done.stdout
+    if clip is None:
+        ffmpeg = _find_ffmpeg()
+        if not ffmpeg:
+            raise UnreadableReference(f'The reference {path.name} is not a 16-bit WAV file, and no ffmpeg '
+                                      f'was found to convert it. Use a WAV file.')
+        with tempfile.TemporaryDirectory(prefix='kittentts-ref-') as folder:
+            raw = Path(folder) / 'clip.raw'
+            code, errors = _run_ffmpeg([ffmpeg, '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+                                        '-i', str(path), '-vn', '-ac', '1', '-ar', str(REFERENCE_RATE),
+                                        '-f', 's16le', '-c:a', 'pcm_s16le', str(raw)])
+            data = raw.read_bytes() if raw.is_file() else b''
+        if code != 0 or not data:
+            tail = ' / '.join(errors.strip().splitlines()[-3:])
+            raise UnreadableReference(f'Could not read the reference {path.name}: {tail or "no audio"}')
+        pcm = array.array('h', data[:len(data) // 2 * 2])
+        if sys.byteorder == 'big':
+            pcm.byteswap()
+        clip = (pcm, REFERENCE_RATE, 1)
+    pcm, rate, channels = clip
+    if len(pcm) // channels < rate // 2:
+        raise UnreadableReference(f'The reference {path.name} is shorter than half a second.')
+    return Clip(array.array('f', (s / 32768.0 for s in pcm)), rate, channels)
 
 
-def clone_voice_file(reference: Path, threads: int, cancel: threading.Event) -> Path:
-    """The clip prepared as a voice (no transcript), cached by the clip's content."""
-    pcm = reference_pcm(reference)
-    if len(pcm) < REFERENCE_RATE:  # half a second of 16-bit samples
-        raise UnreadableReference(f'The reference {reference.name} is shorter than half a second.')
-    digest = hashlib.sha256()
-    digest.update(pins()['ref_encoder']['sha256'].encode())
-    digest.update(pins()['files']['spk_proj']['sha256'].encode())
-    digest.update(pcm)
-    target = download.cache_root() / 'clones' / f'{digest.hexdigest()[:32]}.json'
-    if target.is_file():
-        return target
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, scratch_name = tempfile.mkstemp(prefix='.reference-', suffix='.s16', dir=target.parent)
-    with os.fdopen(fd, 'wb') as out:
-        out.write(pcm)
-    scratch = Path(scratch_name)
-    started = time.monotonic()
+# ---------------------------------------------------------------------------
+# audio.cpp's C API (include/audiocpp.h)
+# ---------------------------------------------------------------------------
+LIBRARY = {'linux': 'libaudiocpp.so.0', 'darwin': 'libaudiocpp.0.dylib', 'win32': 'audiocpp.dll'}
+ABI_MAJOR = 0
+
+OK = 0
+ERR_OUT_OF_MEMORY = 5
+ERR_CANCELLED = 8
+
+_LOG_LEVELS = {1: logging.DEBUG, 2: logging.DEBUG, 3: logging.WARNING, 4: logging.ERROR}
+
+
+class _BackendConfig(ctypes.Structure):
+    _fields_ = [('backend', ctypes.c_char_p), ('device', ctypes.c_int), ('threads', ctypes.c_int)]
+
+
+class _ModelConfig(ctypes.Structure):
+    _fields_ = [('family_hint', ctypes.c_char_p), ('config_id', ctypes.c_char_p),
+                ('weight_id', ctypes.c_char_p), ('model_spec_override', ctypes.c_char_p)]
+
+
+_LOG_CALLBACK = ctypes.CFUNCTYPE(None, ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p)
+
+
+def runtime_dir() -> Path:
+    """Where audio.cpp is: $KITTENTTS_AUDIOCPP_DIR, the frozen bundle's, or build/assets/audiocpp/."""
+    override = (os.environ.get('KITTENTTS_AUDIOCPP_DIR') or '').strip()
+    if override:
+        return Path(os.path.expanduser(override))
+    if getattr(sys, 'frozen', False):
+        return Path(getattr(sys, '_MEIPASS', Path(sys.executable).parent)) / 'audiocpp'
+    return _PACKAGE.parent / 'build' / 'assets' / 'audiocpp'
+
+
+_lib = None
+_log_callback = None  # kept alive for as long as the library may call it
+
+
+def _on_log(level: int, text: bytes, _user) -> None:
+    message = (text or b'').decode('utf-8', 'replace').rstrip()
+    if message:
+        log.log(_LOG_LEVELS.get(level, logging.DEBUG), 'audio.cpp: %s', message)
+
+
+def load_library():
+    """audio.cpp's C library, loaded once, with its functions typed."""
+    global _lib, _log_callback
+    if _lib is not None:
+        return _lib
+    folder = runtime_dir()
+    path = folder / LIBRARY.get(sys.platform, LIBRARY['linux'])
+    if not path.is_file():
+        raise EngineError(f'audio.cpp is missing: no {path}')
+    if sys.platform == 'win32':
+        os.add_dll_directory(str(folder))
     try:
-        _run([str(binary_path('kitten-ref')),
-              '--encoder', str(download.local_path(pins()['ref_encoder'], revision())),
-              '--spk-proj', str(_path('spk_proj')),
-              '--input', str(scratch), '--output', str(target), '--threads', str(threads)],
-             cancel, 'Preparing the cloned voice')
+        lib = ctypes.CDLL(str(path))
+    except OSError as exc:
+        raise EngineError(f'could not load {path.name}: {exc}') from exc
+
+    c = ctypes
+    handle = c.POINTER(c.c_void_p)
+    signatures = {
+        'audiocpp_abi_version': (c.c_uint32, []),
+        'audiocpp_build_version': (c.c_char_p, []),
+        'audiocpp_last_error': (c.c_char_p, []),
+        'audiocpp_log_set': (None, [_LOG_CALLBACK, c.c_void_p]),
+        'audiocpp_registry_create': (c.c_int, [c.c_char_p, handle]),
+        'audiocpp_registry_free': (None, [c.c_void_p]),
+        'audiocpp_registry_family_count': (c.c_size_t, [c.c_void_p]),
+        'audiocpp_registry_family': (c.c_int, [c.c_void_p, c.c_size_t, c.POINTER(c.c_char_p)]),
+        'audiocpp_options_create': (c.c_void_p, []),
+        'audiocpp_options_set': (c.c_int, [c.c_void_p, c.c_char_p, c.c_char_p]),
+        'audiocpp_options_free': (None, [c.c_void_p]),
+        'audiocpp_model_load': (c.c_int, [c.c_void_p, c.c_char_p, c.POINTER(_ModelConfig), c.c_void_p, handle]),
+        'audiocpp_model_free': (None, [c.c_void_p]),
+        'audiocpp_session_create': (c.c_int, [c.c_void_p, c.c_char_p, c.c_char_p, c.POINTER(_BackendConfig),
+                                              c.c_void_p, handle]),
+        'audiocpp_session_free': (None, [c.c_void_p]),
+        'audiocpp_session_run': (c.c_int, [c.c_void_p, c.c_void_p, handle]),
+        'audiocpp_request_create': (c.c_void_p, []),
+        'audiocpp_request_free': (None, [c.c_void_p]),
+        'audiocpp_request_set_text': (c.c_int, [c.c_void_p, c.c_char_p, c.c_char_p]),
+        'audiocpp_request_set_option': (c.c_int, [c.c_void_p, c.c_char_p, c.c_char_p]),
+        'audiocpp_request_set_voice_audio': (c.c_int, [c.c_void_p, c.POINTER(c.c_float), c.c_size_t,
+                                                       c.c_int, c.c_int]),
+        'audiocpp_result_free': (None, [c.c_void_p]),
+        'audiocpp_result_audio': (c.c_int, [c.c_void_p, c.POINTER(c.POINTER(c.c_float)), c.POINTER(c.c_size_t),
+                                            c.POINTER(c.c_int), c.POINTER(c.c_int)]),
+    }
+    for name, (restype, argtypes) in signatures.items():
+        try:
+            function = getattr(lib, name)
+        except AttributeError as exc:
+            raise EngineError(f'{path.name} has no {name}: not the build tools/build_native.py makes') from exc
+        function.restype = restype
+        function.argtypes = argtypes
+    abi = lib.audiocpp_abi_version()
+    if abi >> 16 != ABI_MAJOR:
+        raise EngineError(f'{path.name} has C ABI {abi >> 16}.{(abi >> 8) & 0xFF}, the add-on needs {ABI_MAJOR}.x')
+    _log_callback = _LOG_CALLBACK(_on_log)
+    lib.audiocpp_log_set(_log_callback, None)
+    _lib = lib
+    return lib
+
+
+def runtime_version() -> str:
+    lib = load_library()
+    abi = lib.audiocpp_abi_version()
+    return f'audio.cpp {lib.audiocpp_build_version().decode()} (C ABI {abi >> 16}.{(abi >> 8) & 0xFF})'
+
+
+def families() -> list[str]:
+    """The model families this build of audio.cpp has; ['kitten_tts2'] for ours."""
+    lib = load_library()
+    registry = ctypes.c_void_p()
+    _check(lib, lib.audiocpp_registry_create(None, ctypes.byref(registry)), 'registry')
+    try:
+        names = []
+        for index in range(lib.audiocpp_registry_family_count(registry)):
+            name = ctypes.c_char_p()
+            _check(lib, lib.audiocpp_registry_family(registry, index, ctypes.byref(name)), 'registry')
+            names.append(name.value.decode())
+        return names
     finally:
-        scratch.unlink(missing_ok=True)
-    log.info('prepared a clone voice from %s (%.1f s of audio) in %.1fs', reference.name,
-             len(pcm) / 2 / REFERENCE_RATE, time.monotonic() - started)
-    return target
+        lib.audiocpp_registry_free(registry)
+
+
+def _check(lib, status: int, what: str) -> None:
+    if status == OK:
+        return
+    detail = (lib.audiocpp_last_error() or b'').decode('utf-8', 'replace')
+    if status == ERR_CANCELLED:
+        raise Cancelled()
+    if status == ERR_OUT_OF_MEMORY:
+        raise MemoryError(f'{what}: {detail}')
+    raise EngineError(f'{what}: {detail}')
 
 
 # ---------------------------------------------------------------------------
-# Synthesis
+# Loading and synthesis
 # ---------------------------------------------------------------------------
+@dataclass
+class Loaded:
+    lib: object
+    registry: ctypes.c_void_p
+    model: ctypes.c_void_p
+    session: ctypes.c_void_p
+    threads: int
+
+
+_loaded: Loaded | None = None
+
+
+def load(path: Path, threads: int = 0) -> Loaded:
+    """KittenTTS 2 from the GGUF file at `path`, in a session on the CPU."""
+    lib = load_library()
+    threads = threads if threads > 0 else default_threads()
+    registry, model, session = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    try:
+        _check(lib, lib.audiocpp_registry_create(None, ctypes.byref(registry)), 'registry')
+        _check(lib, lib.audiocpp_model_load(registry, str(path).encode(),
+                                            ctypes.byref(_ModelConfig(b'kitten_tts2', None, None, None)),
+                                            None, ctypes.byref(model)), 'loading KittenTTS 2')
+        _check(lib, lib.audiocpp_session_create(model, b'tts', b'offline',
+                                                ctypes.byref(_BackendConfig(b'cpu', 0, threads)),
+                                                None, ctypes.byref(session)), 'session')
+    except BaseException:
+        lib.audiocpp_session_free(session)
+        lib.audiocpp_model_free(model)
+        lib.audiocpp_registry_free(registry)
+        raise
+    return Loaded(lib=lib, registry=registry, model=model, session=session, threads=threads)
+
+
+def loaded(threads: int = 0) -> Loaded:
+    """The model, loaded once. A different thread count loads it again."""
+    global _loaded
+    threads = threads if threads > 0 else default_threads()
+    if _loaded is not None and _loaded.threads == threads:
+        return _loaded
+    if _loaded is not None:
+        close(_loaded)
+        _loaded = None
+    started = time.monotonic()
+    _loaded = load(model_path(), threads)
+    log.info('KittenTTS 2 loaded in %.1fs, %d threads', time.monotonic() - started, threads)
+    return _loaded
+
+
+def close(model: Loaded) -> None:
+    model.lib.audiocpp_session_free(model.session)
+    model.lib.audiocpp_model_free(model.model)
+    model.lib.audiocpp_registry_free(model.registry)
+
+
+def speak(model: Loaded, text: str, *, voice: str | None = None, reference: Clip | None = None,
+          transcript: str | None = None, seed: int = 42, preset: str = 'stable') -> array.array:
+    """float32 mono samples at SAMPLE_RATE: `text` in the built-in `voice`, or
+    cloned from the `reference` clip and its `transcript`."""
+    lib = model.lib
+    request = lib.audiocpp_request_create()
+    result = ctypes.c_void_p()
+    try:
+        _check(lib, lib.audiocpp_request_set_text(request, text.encode('utf-8'), None), 'text')
+        for key, value in (('seed', str(int(seed) & 0x7FFFFFFF)), ('preset', preset)):
+            _check(lib, lib.audiocpp_request_set_option(request, key.encode(), value.encode()), key)
+        if reference is not None:
+            samples = (ctypes.c_float * len(reference.samples)).from_buffer(reference.samples)
+            _check(lib, lib.audiocpp_request_set_voice_audio(request, samples, reference.frames, reference.rate,
+                                                             reference.channels), 'reference clip')
+            _check(lib, lib.audiocpp_request_set_option(request, b'reference_text', transcript.encode('utf-8')),
+                   'transcript')
+        elif voice:
+            _check(lib, lib.audiocpp_request_set_option(request, b'voice_id', voice.encode()), 'voice')
+        _check(lib, lib.audiocpp_session_run(model.session, request, ctypes.byref(result)), 'synthesis')
+        data, frames = ctypes.POINTER(ctypes.c_float)(), ctypes.c_size_t()
+        rate, channels = ctypes.c_int(), ctypes.c_int()
+        _check(lib, lib.audiocpp_result_audio(result, ctypes.byref(data), ctypes.byref(frames),
+                                              ctypes.byref(rate), ctypes.byref(channels)), 'synthesis')
+        if rate.value != SAMPLE_RATE or channels.value != 1:
+            raise EngineError(f'KittenTTS 2 made {channels.value} channel(s) at {rate.value} Hz')
+        out = array.array('f')
+        out.frombytes(ctypes.string_at(data, frames.value * 4))
+        return out
+    finally:
+        lib.audiocpp_result_free(result)
+        lib.audiocpp_request_free(request)
+
+
 @dataclass
 class Speech:
     path: Path
     duration_sec: float
     sample_rate: int
     seconds: float  # wall time
-
-
-def _write_run_files(voice_file: Path, transcript: str | None) -> None:
-    """run/voice.json with the line's voice, and the config.json naming it."""
-    root = revision_root()
-    entry = json.loads(voice_file.read_text(encoding='utf-8'))
-    if transcript is not None:
-        entry['transcript'] = transcript
-    entry.setdefault('transcript', '')
-    voice_path = root / 'run' / 'voice.json'
-    voice_path.parent.mkdir(parents=True, exist_ok=True)
-    voice_path.write_text(json.dumps({VOICE_NAME: entry}, ensure_ascii=False, separators=(',', ':')),
-                          encoding='utf-8')
-    files = pins()['files']
-    config = json.loads(_path('config').read_text(encoding='utf-8'))
-    config['default_decoder'] = 'default'
-    config['cpp'] = {
-        'version': 1,
-        'gguf': {'file': files['model']['path'], 'size': files['model']['size']},
-        'decoders': {'default': {
-            'torchscript': {'file': files['decoder']['path'], 'size': files['decoder']['size']},
-            'voices': {'file': 'run/voice.json', 'size': voice_path.stat().st_size},
-        }},
-    }
-    scratch = root / 'config.json.tmp'
-    scratch.write_text(json.dumps(config, indent=1), encoding='utf-8')
-    os.replace(scratch, root / 'config.json')
-
-
-def read_float_wav(path: Path) -> tuple[array.array, int]:
-    """Samples and rate of a mono WAV: 32-bit float (what kitten-tts writes) or 16-bit PCM."""
-    data = path.read_bytes()
-    if data[:4] != b'RIFF' or data[8:12] != b'WAVE':
-        raise EngineError(f'{path.name} is not a WAV file')
-    fmt = None
-    position = 12
-    while position + 8 <= len(data):
-        chunk, size = data[position:position + 4], struct.unpack_from('<I', data, position + 4)[0]
-        body = data[position + 8:position + 8 + size]
-        if chunk == b'fmt ':
-            fmt = struct.unpack_from('<HHIIHH', body, 0)
-        elif chunk == b'data' and fmt is not None:
-            code, channels, rate, _, _, bits = fmt
-            if channels != 1:
-                raise EngineError(f'kitten-tts wrote {channels} channels, expected mono')
-            if code == 3 and bits == 32:
-                samples = array.array('f', body[:len(body) // 4 * 4])
-            elif code == 1 and bits == 16:
-                samples = array.array('h', body[:len(body) // 2 * 2])
-                samples = array.array('f', (s / 32768.0 for s in samples))
-            else:
-                raise EngineError(f'kitten-tts wrote WAV format {code} at {bits} bits')
-            if sys.byteorder == 'big':
-                samples.byteswap()
-            return samples, rate
-        position += 8 + size + (size & 1)
-    raise EngineError(f'{path.name} has no audio')
 
 
 def trim_silence(samples: array.array, rate: int, keep_sec: float = 0.1,
@@ -459,90 +520,26 @@ def write_pcm16(path: Path, samples: array.array, rate: int) -> None:
         out.writeframes(pcm.tobytes())
 
 
-def synthesize(text: str, voice_file: Path, output: Path, *, transcript: str | None = None,
-               use_reference: bool = True, normalize: bool = True, seed: int = 42,
-               preset: str = 'stable', threads: int = 0,
+def synthesize(text: str, output: Path, *, voice: str | None = None, reference: Path | None = None,
+               transcript: str | None = None, seed: int = 42, preset: str = 'stable', threads: int = 0,
                cancel: threading.Event | None = None) -> Speech:
-    """Speak `text` into `output` (16-bit mono WAV, 24 kHz). The files must be downloaded.
-
-    `transcript` replaces the voice's own (a clone's comes from the host).
-    `use_reference=False` leaves the reference clip out of the prompt, so only
-    its timbre is used; it has to be when there is no transcript.
-    """
-    cancel = cancel or threading.Event()
-    threads = threads if threads > 0 else default_threads()
-    _write_run_files(voice_file, transcript)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    # Written beside the output and renamed, so the host never sees half a file.
-    fd, raw_name = tempfile.mkstemp(prefix='.kittentts-', suffix='.wav', dir=output.parent)
-    os.close(fd)
-    raw = Path(raw_name)
-    final = raw.with_name(raw.stem + '-pcm.wav')
-    report = raw.with_name(raw.stem + '-report.json')
-    cmd = [str(binary_path()), '--assets', str(revision_root()), '--offline',
-           '--data', str(text_data_dir()), '--voice', VOICE_NAME, '--text', text,
-           '--output', str(raw), '--report', str(report), '--threads', str(threads),
-           '--preset', preset, '--max-tokens', str(max_tokens(text))]
-    if not normalize:
-        cmd.append('--no-normalize')
-    if not use_reference:
-        cmd.append('--no-reference')
+    """Speak `text` into `output` (16-bit mono WAV, 24 kHz), in the built-in
+    `voice`, or cloned from `reference` and its `transcript`. The model must
+    be downloaded."""
     started = time.monotonic()
-    try:
-        for attempt in range(ATTEMPTS):
-            attempt_seed = (seed + 7919 * attempt) & 0x7FFFFFFF
-            messages = _run(cmd + ['--seed', str(attempt_seed)], cancel, 'kitten-tts')
-            if finished(report):
-                break
-            log.warning('kitten-tts did not finish the line with seed %d (attempt %d of %d): %s',
-                        attempt_seed, attempt + 1, ATTEMPTS, summary(report) or ' / '.join(messages[-3:]))
-        else:
-            raise EngineError('KittenTTS could not finish this line: it kept producing silence. '
-                              'Try another seed or another voice, or reword the line.')
-        samples, rate = read_float_wav(raw)
-        samples = trim_silence(samples, rate)
-        if not samples:
-            raise EngineError('kitten-tts wrote no audio')
-        write_pcm16(final, samples, rate)
-        os.replace(final, output)
-    finally:
-        for path in (raw, final, report):
-            path.unlink(missing_ok=True)
-    return Speech(output, len(samples) / float(rate), rate, time.monotonic() - started)
-
-
-# A line can go wrong: the model may fall into a run of silence tokens instead
-# of speaking, and either reach its token budget or stop with no usable scores
-# (native/patches/0001). Either way the report marks the chunk unterminated,
-# and the line is tried again with another seed.
-ATTEMPTS = 3
-
-
-def max_tokens(text: str) -> int:
-    """The token budget for a line: 25 tokens are a second of speech.
-
-    Upstream gives a single chunk 1000 tokens, 40 seconds. Six tokens per
-    character is several times what speech takes in any of the languages (a
-    Chinese character, the slowest, is about a quarter of a second), and keeps a
-    runaway line from costing a minute before it is retried.
-    """
-    return max(250, min(1000, 6 * len(text)))
-
-
-def summary(report: Path) -> str:
-    """Per chunk: tokens generated, of which speech, and whether it ended."""
-    try:
-        chunks = json.loads(report.read_text(encoding='utf-8'))['chunks']
-    except (OSError, ValueError, KeyError, TypeError):
-        return ''
-    return '; '.join(f'{len(c.get("generated", []))} tokens, {len(c.get("audio_tokens", []))} audio, '
-                     f'{"ended" if c.get("terminated") else "unfinished"}' for c in chunks)
-
-
-def finished(report: Path) -> bool:
-    """True when every chunk of the line ended on its own stop token."""
-    try:
-        chunks = json.loads(report.read_text(encoding='utf-8'))['chunks']
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
-    return bool(chunks) and all(chunk.get('terminated') for chunk in chunks)
+    if reference is not None and not (transcript or '').strip():
+        raise UnreadableReference('Cloning needs the transcript of the reference clip, and none came with it. '
+                                  'Give the reference clip its transcript in Configure, or pick another voice.')
+    clip = reference_samples(reference) if reference is not None else None
+    model = loaded(threads)
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    samples = speak(model, text, voice=voice, reference=clip, transcript=transcript, seed=seed, preset=preset)
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    samples = trim_silence(samples, SAMPLE_RATE)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    part = output.with_name(output.name + '.part')
+    write_pcm16(part, samples, SAMPLE_RATE)
+    part.replace(output)
+    return Speech(output, len(samples) / SAMPLE_RATE, SAMPLE_RATE, time.monotonic() - started)

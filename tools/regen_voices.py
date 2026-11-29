@@ -4,7 +4,8 @@
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
 
-The built-in voices are the entries of the pinned revision's voices/voices.json
+The built-in voices are the entries of KittenML's voices/voices.json, at the
+revision voice_list.json records (or the one given as an argument)
 (the Python package's list: name, voice_id, transcript). Each voice_id names the
 speaker and, for the non-English ones, the language:
 
@@ -27,8 +28,11 @@ import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PINS = REPO_ROOT / 'kittentts_addon' / 'pins.json'
 OUT = REPO_ROOT / 'kittentts_addon' / 'voice_list.json'
+# The names come from KittenML's own voice lists, at the revision the current
+# list was made from (voice_list.json records it). audio.cpp's GGUF carries
+# the same voices under the same names (tests/test_installed.py speaks some).
+KITTENML = {'repo': 'KittenML/kitten-tts-2', 'native_voices': 'cpp/default/voices.json'}
 MANIFEST = REPO_ROOT / 'manifest.json'
 
 LANGUAGE_CODES = ('es', 'fr', 'de', 'it', 'pt', 'ru', 'zh', 'ja', 'ko', 'ar', 'hi', 'tr', 'nl', 'pl', 'id')
@@ -99,9 +103,10 @@ def describe(name: str, voice_id: str) -> tuple[str, str]:
 
 
 def main() -> int:
-    pins = json.loads(PINS.read_text(encoding='utf-8'))
+    pins = {'repo': KITTENML['repo'],
+            'revision': sys.argv[1] if len(sys.argv) > 1 else json.loads(OUT.read_text(encoding='utf-8'))['revision']}
     listed = fetch_json(pins, 'voices/voices.json')
-    native = fetch_json(pins, pins['files']['voices']['path'])
+    native = fetch_json(pins, KITTENML['native_voices'])
     if set(listed) != set(native):
         raise SystemExit(f'FATAL: the Python and C++ voice lists differ: {sorted(set(listed) ^ set(native))}')
     voices = []

@@ -2,19 +2,21 @@
 
 Powered by KittenML.
 
-The add-on archive holds none of KittenML's weights. On the first line, the
-add-on downloads them on your computer from KittenML's Hugging Face
-repository [KittenML/kitten-tts-2](https://huggingface.co/KittenML/kitten-tts-2),
-at the revision `kittentts_addon/pins.json` names, each file checked by its
-sha256:
+The add-on archive holds none of the model. On the first line, the add-on
+downloads KittenTTS 2 as converted by the audio.cpp project to its GGUF format,
+from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf)
+at the revision `kittentts_addon/pins.json` names, checked by its sha256: one
+file, `KittenTTS2-GGUF/kitten-tts2-20261021-tq2_1.gguf` (2.2 GB). It holds:
 
-| File | What it is |
-|---|---|
-| `cpp/model-tq2_1.gguf` | the KittenTTS 2 language model (1.7B parameters, ternary weights) |
-| `cpp/default/decoder.pt` | the S3 decoder, from speech tokens to 24 kHz audio |
-| `cpp/default/voices.json` | the 115 built-in voices |
-| `config.json`, `LICENSE.md` | the model's settings, and its licence |
-| 2 MB of `lm/model-ternary.safetensors` | the speaker head (`spk_proj`), only for cloning |
+| Part | From | Licence |
+|---|---|---|
+| The KittenTTS 2 language model (1.7B parameters, ternary weights), its speaker head and 124 prepared voices | [KittenML/kitten-tts-2](https://huggingface.co/KittenML/kitten-tts-2) | Stellon Labs Community License (below) |
+| The S3 meanflow decoder, the HiFT vocoder, the S3 speech tokenizer and the CAMPPlus speaker encoder | [ResembleAI/chatterbox-turbo](https://huggingface.co/ResembleAI/chatterbox-turbo) | MIT, [components/chatterbox-LICENSE](components/chatterbox-LICENSE) |
+| The S3 tokenizer's design and original weights | [FunAudioLLM/CosyVoice](https://github.com/FunAudioLLM/CosyVoice) | Apache-2.0, [components/CosyVoice-LICENSE](components/CosyVoice-LICENSE), [components/s3tokenizer-LICENSE](components/s3tokenizer-LICENSE) |
+| The speaker model (XVector SincNet) | KittenML's `speaker/`, derived from pyannote | MIT, [components/pyannote-speaker-LICENSE](components/pyannote-speaker-LICENSE) |
+
+KittenML's `kittenml` Python package, from which the model's front end comes,
+is under Apache-2.0 ([components/kittenml-LICENSE](components/kittenml-LICENSE)).
 
 ## The licence: Stellon Labs Community License
 
@@ -37,9 +39,6 @@ text before relying on this summary:
 "This Stellon Labs Model is licensed under the Stellon Labs Community License,
 Copyright © Stellon Labs Inc. All Rights Reserved."
 
-Two parts of that repository have their own terms: `speaker/`, a pyannote
-speaker model, under MIT, and the `kittenml` Python package, under Apache-2.0.
-
 ## The voices
 
 KittenML does not say where the built-in voices' reference recordings come
@@ -49,4 +48,5 @@ the model continues from.
 ## Cloning
 
 A cloned voice is made on your computer from the clip Subtitld cuts from the
-video. Clone only voices you have the right to use.
+video and the subtitle text spoken in it. Clone only voices you have the right
+to use.
