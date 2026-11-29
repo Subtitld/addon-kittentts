@@ -60,24 +60,22 @@ def test_every_language_has_its_default_voice():
 
 def test_options_match_the_code():
     fields = {f['key']: f for f in MANIFEST['config_schema']['fields']}
-    assert set(fields) == {'preset', 'threads', 'voice_ref_audio', 'voice_ref_text', 'skip_ref_text'}
+    assert set(fields) == {'preset', 'threads', 'voice_ref_audio', 'voice_ref_text'}
     assert sorted(o['value'] for o in fields['preset']['options']) == ['expressive', 'stable']
     assert fields['voice_ref_audio']['type'] == 'file'
-    assert fields['skip_ref_text']['type'] == 'bool'
+    # Cloning without the transcript went with KittenML's runtime: audio.cpp needs it.
+    assert 'skip_ref_text' not in fields
 
 
-def test_pins_name_one_revision_and_no_stellon_file_of_ours():
+def test_pins_name_the_gguf_at_one_revision():
     data = pins()
-    assert data['repo'] == 'KittenML/kitten-tts-2'
+    assert data['repo'] == 'audio-cpp/audio.cpp-gguf'
     assert _REVISION.match(data['revision'])
-    assert voices.REVISION == data['revision']
-    assert MANIFEST['models'][0]['revision'] == data['revision']
-    for key, pin in data['files'].items():
-        assert _SHA256.match(pin['sha256']) and pin['size'] > 0, key
-        assert 'url' not in pin, key   # KittenML's files come from KittenML's repository
-    spk = data['files']['spk_proj']
-    assert spk['path'] == 'lm/model-ternary.safetensors' and spk['size'] == 2109440 and spk['offset'] > 0
-    assert data['files']['config']['save_as'] != 'config.json'
-    encoder = data['ref_encoder']
-    assert encoder['url'].startswith('https://github.com/Subtitld/addon-kittentts/releases/download/')
-    assert encoder['url'].endswith('/' + encoder['path']) and _SHA256.match(encoder['sha256'])
+    assert MANIFEST['models'][0]['revision'] == data['revision'] and len(MANIFEST['models']) == 1
+    assert list(data['files']) == ['model']
+    model = data['files']['model']
+    assert model['path'].startswith('KittenTTS2-GGUF/') and model['path'].endswith('.gguf')
+    assert _SHA256.match(model['sha256']) and model['size'] > 1e9
+    assert MANIFEST['models'][0]['size_mb'] == round(model['size'] / 2**20)
+    # The voice names come from KittenML's own voice list, at its revision.
+    assert _REVISION.match(voices.REVISION)

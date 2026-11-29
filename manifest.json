@@ -3,7 +3,7 @@
   "id": "kittentts",
   "version": "26.10.1",
   "display_name": "KittenTTS 2 (offline, voice clone, 16 languages)",
-  "summary": "KittenML's KittenTTS 2: speaks 16 languages at 24 kHz in the speaker's own voice, cloned from the video, or in 115 built-in voices, on the CPU at about real time. The model, about 1.6 GB, downloads on first use; cloning adds 540 MB. The weights are under the Stellon Labs Community License: commercial use is free only below US$1M a year in revenue or funding, and needs registering with Stellon Labs.",
+  "summary": "KittenML's KittenTTS 2: speaks 16 languages at 24 kHz in the speaker's own voice, cloned from the video, or in 115 built-in voices, on the CPU. The model, 2.2 GB, downloads on first use. The weights are under the Stellon Labs Community License: commercial use is free only below US$1M a year in revenue or funding, and needs registering with Stellon Labs.",
   "author": "Subtitld",
   "homepage": "https://github.com/Subtitld/addon-kittentts",
   "license": "Apache-2.0 (add-on); MIT and Apache-2.0 (runtime, reference encoder); Stellon Labs Community License (KittenTTS 2 weights, downloaded on first use)",
@@ -13,12 +13,17 @@
   "platforms": [
     "linux",
     "macos",
-    "windows"
+    "windows",
+    "haiku"
+  ],
+  "haiku_packages": [
+    "python3.14"
   ],
   "tasks": [
     "tts.synthesize"
   ],
   "compute": "cpu",
+  "accelerators": [],
   "voice_clone": true,
   "languages": [
     "en",
@@ -742,26 +747,17 @@
   "models": [
     {
       "id": "kitten-tts-2",
-      "display_name": "KittenTTS 2 (1.7B, ternary)",
-      "repo": "KittenML/kitten-tts-2",
-      "revision": "c93cb7c271baa51d9ae8204d5277988906f235a2",
-      "size_mb": 1588,
+      "display_name": "KittenTTS 2 (1.7B, ternary), as audio.cpp's GGUF",
+      "repo": "audio-cpp/audio.cpp-gguf",
+      "revision": "260c7cdefe0c7508190235869deae079782dd5e4",
+      "size_mb": 2118,
       "license": "Stellon Labs Community License",
       "bundled": false,
       "default": true
-    },
-    {
-      "id": "ref-encoder",
-      "display_name": "Reference encoder, for cloning",
-      "repo": "Subtitld/addon-kittentts",
-      "size_mb": 517,
-      "license": "MIT",
-      "bundled": false,
-      "default": false
     }
   ],
-  "disk_required_mb": 2900,
-  "ram_required_mb": 3072,
+  "disk_required_mb": 2600,
+  "ram_required_mb": 4096,
   "config_schema": {
     "fields": [
       {
@@ -801,14 +797,7 @@
         "key": "voice_ref_text",
         "type": "string",
         "label": "Fallback reference transcript",
-        "help": "The exact words spoken in the fallback clip. With them the clone is closer to the speaker and makes fewer mistakes."
-      },
-      {
-        "key": "skip_ref_text",
-        "type": "bool",
-        "default": false,
-        "label": "Clone the timbre only",
-        "help": "Subtitld normally sends, with the speaker's clip, the subtitle text spoken in it, and KittenTTS then continues from the clip, which is closer to the speaker and steadier. With this on, only the timbre is cloned. Try it if a dub into another language keeps the speaker's accent, or when the subtitles paraphrase the speech."
+        "help": "The exact words spoken in the fallback clip. The speaker's own voice needs them: KittenTTS 2 clones a voice from a clip and its transcript."
       }
     ]
   }

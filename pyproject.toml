@@ -11,9 +11,9 @@ license = { text = "Apache-2.0" }
 authors = [{ name = "Subtitld", email = "jbopen@gmail.com" }]
 requires-python = ">=3.10"
 
-# No runtime dependencies. Synthesis is KittenML's kitten-tts runtime and this
-# add-on's kitten-ref, built by tools/build_native.py; the downloads use the
-# standard library.
+# No runtime dependencies. Synthesis is audio.cpp, built by
+# tools/build_native.py into build/assets/ and loaded with ctypes; the
+# download uses the standard library.
 dependencies = []
 
 [project.optional-dependencies]
@@ -32,4 +32,5 @@ packages = ["kittentts_addon"]
 kittentts_addon = ["pins.json", "voice_list.json"]
 
 [tool.pytest.ini_options]
+markers = ["weights: needs the 2.2 GB KittenTTS 2 model, named by KITTENTTS_TEST_MODEL (local runs only)"]
 testpaths = ["tests"]

@@ -2,8 +2,9 @@
 
 Offline **text-to-speech and voice cloning** for
 [Subtitld](https://github.com/Subtitld/subtitld), powered by KittenML's
-[KittenTTS 2](https://huggingface.co/KittenML/kitten-tts-2), run by KittenML's
-own C++ runtime, [kitten-tts-2-cpp](https://github.com/KittenML/kitten-tts-2-cpp).
+[KittenTTS 2](https://huggingface.co/KittenML/kitten-tts-2), run by
+[audio.cpp](https://github.com/0xShug0/audio.cpp), a ggml runtime that runs the
+whole model natively. On Linux, macOS, Windows and Haiku.
 
 Powered by KittenML.
 
@@ -14,12 +15,11 @@ Powered by KittenML.
 - **16 languages, 115 built-in voices.** English (50 voices), Spanish, French,
   German, Italian, Portuguese, Russian, Chinese, Japanese, Korean, Arabic,
   Hindi, Turkish, Dutch, Polish and Indonesian, at 24 kHz.
-- **CPU only, about real time.** On a laptop CPU (i7-13700T), a second of
-  speech takes 1.1 to 1.5 seconds to make, with about 2.3 GB of memory. No GPU,
-  and no Python packages beyond the standard library.
-- **Offline after the first line.** The model, 1.66 GB, downloads on the first
-  line, and the reference encoder, 542 MB, on the first cloned line. After
-  that nothing leaves the machine: no telemetry, no account.
+- **CPU only.** On a laptop CPU (i7-13700T), a second of speech takes about
+  1.5 seconds to make, with about 3.2 GB of memory (3.6 GB when cloning). No
+  GPU, and no Python packages beyond the standard library.
+- **Offline after the first line.** The model, 2.2 GB, downloads on the first
+  line. After that nothing leaves the machine: no telemetry, no account.
 
 ## The licence of the weights: read this first
 
@@ -47,20 +47,13 @@ voices.
 ## Cloning
 
 Pick **Speaker's own voice (cloned from the video)** for a speaker, and turn on
-the original voice for them in Subtitld. Subtitld sends a clip of the speaker,
-3 to 12 seconds, and the subtitle text spoken in it:
-
-- **With the text**, KittenTTS continues from the clip, which is closest to
-  the speaker and steadiest. In a test (two speakers, two Portuguese lines,
-  two seeds, English references), the clones scored a speaker similarity of
-  0.80, against 0.61 between two different people, with 4% of words wrong.
-- **Without it**, or with **Clone the timbre only** on, only the timbre is
-  used: a little less close (0.76), and less steady (13% of words wrong,
-  mostly one bad line out of eight).
-
-Preparing a voice from a clip takes about 2 seconds, once per clip. Clips
-shorter than 6 seconds are repeated to 6 seconds for the decoder, as KittenML's
-own code does. Clone only voices you have the right to use.
+the original voice for them in Subtitld. Subtitld sends a clip of the speaker
+and the subtitle text spoken in it, and KittenTTS 2 continues from the clip.
+The text is required: a clone without it is refused with a message saying so.
+Up to 26.10.1, with KittenML's own runtime, the timbre alone could be cloned
+too (the "Clone the timbre only" setting); audio.cpp's KittenTTS 2 always
+needs the transcript, so that setting is gone. Clone only voices you have the
+right to use.
 
 ## Built-in voices
 
@@ -94,46 +87,42 @@ Set these in **Settings ▸ Add-ons ▸ KittenTTS 2 ▸ Configure**.
 | Delivery | Stable | `KITTENTTS_PRESET` | `stable` or `expressive` (livelier, less predictable). |
 | CPU threads | 0 (automatic) | `KITTENTTS_THREADS` | 0 picks the performance cores of a hybrid CPU, else one per core, at most 8. |
 | Fallback reference clip | — | `KITTENTTS_VOICE_REF_AUDIO` | For the clone when Subtitld sends no clip. WAV preferred; other formats need ffmpeg. |
-| Fallback reference transcript | — | `KITTENTTS_VOICE_REF_TEXT` | The words spoken in the fallback clip. |
-| Clone the timbre only | off | `KITTENTTS_SKIP_REF_TEXT` | Leave the clip's words out of the prompt. |
+| Fallback reference transcript | — | `KITTENTTS_VOICE_REF_TEXT` | The words spoken in the fallback clip; the clone needs them. |
 
 ## Requirements
 
-- A 64-bit CPU: x86-64 with AVX2, FMA and F16C (Intel since 2013, AMD since
-  2015, but not every Celeron, Pentium or Atom), or Apple Silicon.
-- About 3 GB of free memory, and 2.9 GB of disk for the model files.
-- Linux (glibc 2.35 or newer), macOS 12 or newer on Apple Silicon, or Windows 10/11.
+- A 64-bit CPU: x86-64 (ggml picks the best code for the processor), or Apple Silicon.
+- About 4 GB of free memory, and 2.6 GB of disk for the model file.
+- Linux (glibc 2.28 or newer), macOS 13.3 or newer on Apple Silicon,
+  Windows 10/11, or Haiku R1/beta5 or newer (x86-64).
 
 ## How it works
 
 | Piece | What it does | Licence |
 |---|---|---|
-| `kitten-tts` | KittenML's runtime: the language model on llama.cpp's ggml, then the S3 decoder on LibTorch | MIT (llama.cpp fork), Apache-2.0 (KittenML's code and text normalizer) |
-| `kitten-ref` | This add-on's: turns a clip into a voice, with the reference encoder | Apache-2.0 |
-| LibTorch | from the PyTorch 2.14.1 CPU wheel, for the decoder and the encoder | BSD-3-Clause |
-| `ref_encoder-1.pt` | the S3 tokenizer, CAMPPlus and a pyannote speaker model, as TorchScript (downloaded; see [THIRD_PARTY_LICENSES/ref-encoder](THIRD_PARTY_LICENSES/ref-encoder/README.md)) | MIT |
-| KittenTTS 2 weights | downloaded from [KittenML/kitten-tts-2](https://huggingface.co/KittenML/kitten-tts-2), pinned by revision and sha256 | Stellon Labs Community License |
+| [audio.cpp](https://github.com/0xShug0/audio.cpp) | runs KittenTTS 2: the Qwen3 language model, the S3 meanflow decoder, HiFT, the S3 tokenizer and the speaker encoders, on ggml; built by `tools/build_native.py` with only KittenTTS 2 in | Apache-2.0 (ggml, cJSON, libyaml: MIT) |
+| KittenTTS 2, as audio.cpp's GGUF | downloaded from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf), pinned by revision and sha256 (see [THIRD_PARTY_LICENSES/models](THIRD_PARTY_LICENSES/models/README.md)) | Stellon Labs Community License; components MIT and Apache-2.0 |
 
-The add-on never redistributes KittenML's weights. Cloning needs the 2 MB
-speaker head of the language model (`spk_proj`), so the add-on downloads just
-that byte range of `lm/model-ternary.safetensors` instead of the whole 954 MB file.
+The add-on never redistributes KittenML's weights. Up to 26.10.1 the add-on
+ran KittenML's own C++ runtime with LibTorch and a reference encoder of its own,
+and downloaded 2.2 GB of KittenML's files; those are removed from the model
+cache once the new model has downloaded.
 
 ## Building
 
 ```
 python -m venv .venv && . .venv/bin/activate
-pip install --index-url https://download.pytorch.org/whl/cpu torch==2.14.1
 pip install -e '.[build,dev]'
-python tools/build_native.py        # needs git, cmake and a C++20 compiler
-pytest
+python tools/build_native.py        # audio.cpp; Linux releases: tools/build_linux.sh
+pytest                              # KITTENTTS_TEST_MODEL=.../kitten-tts2-20261021-tq2_1.gguf for the model tests
 pyinstaller pyinstaller.spec --noconfirm
+dist/kittentts-addon/kittentts-addon --self-test
 ```
 
-`tools/pin_models.py` pins a new KittenTTS 2 revision, `tools/regen_voices.py`
-regenerates the voice list from it, and `tools/export_ref_encoder.py`
-re-exports the reference encoder (it needs the `kittenml` package).
-`.github/workflows/release.yml` builds and tests the Linux, macOS and Windows
-archives and publishes them on a `v*` tag.
+`tools/pin_models.py` pins the GGUF, and `tools/regen_voices.py` regenerates
+the voice list from KittenML's repository. `.github/workflows/release.yml`
+builds and tests the Linux, macOS and Windows archives and publishes them on a
+`v*` tag; the Haiku archive is built on Haiku (`tools/build_haiku.py`).
 
 ## Licence
 

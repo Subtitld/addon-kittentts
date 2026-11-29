@@ -1,155 +1,176 @@
-"""The add-on as Subtitld runs it: a process spoken to over stdio, speaking for real.
+"""The frozen binary, unpacked from its release archive the way Subtitld installs it.
 
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
 
-By default the process is the source tree (`python -m kittentts_addon`) with
-the programs from tools/build_native.py. With KITTENTTS_TEST_BINARY set it is
-that executable instead, which is how the release workflow runs these tests:
-on the frozen add-on unpacked from the release zip the way Subtitld installs
-it, with nothing but what is inside its own bundle.
+$KITTENTTS_TEST_BINARY names the binary; without it these tests skip. The
+release workflow sets it on every platform. CI proves the bundle with
+--self-test (audio.cpp loaded with KittenTTS 2 in it, a clip read) and the
+protocol. The tests marked `weights` also speak, clone and cancel for real;
+they run when $KITTENTTS_TEST_MODELS_DIR holds the model (as
+$SUBTITLD_MODELS_DIR would, kittentts/<revision>/KittenTTS2-GGUF/ inside),
+and download it, 2.2 GB, when it does not:
 
-The files download into $SUBTITLD_MODELS_DIR (a temporary folder when it is
-not set): the model, 1.66 GB, and the reference encoder, 542 MB.
-
-The clone is made from a line the add-on itself spoke in English, then asked
-to speak Portuguese: the reference clip has to be someone, and KittenTTS's own
-output is the add-on's to use.
+    KITTENTTS_TEST_BINARY=... KITTENTTS_TEST_MODELS_DIR=~/.cache/subtitld/models pytest tests/test_installed.py
 """
 
 from __future__ import annotations
 
-import array
 import json
 import os
 import subprocess
-import sys
-import tempfile
+import threading
 import wave
 from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT))
-
-from kittentts_addon import engine, voices  # noqa: E402
-
-BINARY = os.environ.get('KITTENTTS_TEST_BINARY')
-HAVE_PROGRAMS = bool(BINARY) or engine.binary_path().is_file()
-
-pytestmark = pytest.mark.skipif(not HAVE_PROGRAMS, reason='no kitten-tts; run tools/build_native.py')
-
-_MODELS = Path(os.environ.get('SUBTITLD_MODELS_DIR') or tempfile.mkdtemp(prefix='kittentts-models-'))
+BINARY = os.environ.get('KITTENTTS_TEST_BINARY', '')
+MODELS = os.environ.get('KITTENTTS_TEST_MODELS_DIR', '')
+pytestmark = pytest.mark.skipif(not BINARY, reason='KITTENTTS_TEST_BINARY is not set')
+needs_weights = pytest.mark.skipif(not MODELS, reason='KITTENTTS_TEST_MODELS_DIR is not set')
 
 
-def _start(cwd: Path, **extra_env: str) -> subprocess.Popen:
-    env = dict(os.environ)
-    env['SUBTITLD_MODELS_DIR'] = str(_MODELS)
-    env.update(extra_env)
-    if BINARY:
-        # The bundle's own programs and code, nothing from this checkout.
-        env.pop('KITTENTTS_ASSETS', None)
-        env.pop('PYTHONPATH', None)
-        command = [BINARY]
-    else:
-        env['PYTHONPATH'] = str(REPO_ROOT)
-        command = [sys.executable, '-m', 'kittentts_addon']
-    return subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+class Addon:
+    """The binary on the protocol, with a watchdog so a hang fails instead of stalling CI."""
+
+    def __init__(self, tmp_path: Path, timeout: float):
+        env = dict(os.environ, SUBTITLD_TEMP_DIR=str(tmp_path),
+                   SUBTITLD_MODELS_DIR=MODELS or str(tmp_path / 'models'))
+        self.proc = subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, env=env)
+        self.timer = threading.Timer(timeout, self.proc.kill)
+        self.timer.start()
+
+    def send(self, frame: dict) -> None:
+        self.proc.stdin.write((json.dumps(frame) + '\n').encode())
+        self.proc.stdin.flush()
+
+    def read(self) -> dict:
+        line = self.proc.stdout.readline()
+        assert line, 'the add-on closed its output (crashed or timed out)'
+        return json.loads(line)
+
+    def until_terminal(self, req_id: str, on_progress=None) -> dict:
+        while True:
+            frame = self.read()
+            if frame.get('id') != req_id:
+                continue
+            if frame['type'] in ('result', 'error'):
+                return frame
+            if on_progress is not None:
+                on_progress(frame)
+
+    def close(self) -> int:
+        try:
+            self.send({'type': 'shutdown'})
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            return self.proc.wait(timeout=15)
+        finally:
+            self.timer.cancel()
+            self.proc.kill()
 
 
-def _say(proc, req_id: str, out: Path, **params) -> tuple[dict, list[dict]]:
-    params = {'output_path': str(out), **params}
-    proc.stdin.write((json.dumps({'id': req_id, 'type': 'tts.synthesize', 'params': params}) + '\n').encode())
-    proc.stdin.flush()
-    progress = []
-    while True:
-        line = proc.stdout.readline()
-        assert line, proc.stderr.read().decode('utf-8', 'replace')
-        frame = json.loads(line)
-        if frame.get('id') != req_id:
-            continue
-        if frame['type'] == 'progress':
-            progress.append(frame)
-            continue
-        return frame, progress
+def test_version():
+    out = subprocess.run([BINARY, '--version'], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0 and out.stdout.startswith('kittentts-addon ')
 
 
-def _check_wav(path: Path, at_least_sec: float) -> float:
-    with wave.open(str(path), 'rb') as wav:
-        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (1, 2, 24000)
-        seconds = wav.getnframes() / wav.getframerate()
-        frames = wav.readframes(wav.getnframes())
-    assert seconds >= at_least_sec
-    assert any(frames[i] for i in range(0, len(frames), 97)), 'the audio is silent'
+def test_self_test_loads_audiocpp():
+    out = subprocess.run([BINARY, '--self-test'], capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr[-2000:]
+    report = json.loads(out.stdout.strip().splitlines()[-1])
+    assert report['ok'] is True and report['frames'] == 16000 and report['voices'] == 115
+    assert 'kitten_tts2' in report['families'] and report['runtime'].startswith('audio.cpp ')
+
+
+def test_handshake_and_refusals(tmp_path):
+    addon = Addon(tmp_path, timeout=120)
+    try:
+        hello = addon.read()
+        assert hello['type'] == 'hello' and hello['addon'] == 'kittentts'
+        addon.send({'type': 'ready', 'host': 'test'})
+        addon.send({'id': 'a', 'type': 'tts.synthesize',
+                    'params': {'text': 'Hi', 'voice': 'nope', 'language': 'en', 'output_path': str(tmp_path / 'a.wav')}})
+        assert addon.until_terminal('a')['code'] == 'unsupported_voice'
+        addon.send({'id': 'b', 'type': 'tts.synthesize',
+                    'params': {'text': 'Hi', 'voice': 'kittentts-clone', 'language': 'en',
+                               'output_path': str(tmp_path / 'b.wav')}})
+        assert addon.until_terminal('b')['code'] == 'bad_params'
+    finally:
+        assert addon.close() == 0
+
+
+def _seconds(path: Path) -> float:
+    with wave.open(str(path)) as clip:
+        assert clip.getframerate() == 24000 and clip.getnchannels() == 1
+        frames = clip.readframes(clip.getnframes())
+        seconds = clip.getnframes() / 24000
+    assert any(frames[i] for i in range(0, len(frames), 97)), f'{path.name}: the audio is silent'
     return seconds
 
 
-def _to_16k(source: Path, target: Path) -> None:
-    """24 kHz to 16 kHz by linear interpolation: crude, and enough for a reference."""
-    with wave.open(str(source), 'rb') as wav:
-        samples = array.array('h', wav.readframes(wav.getnframes()))
-    out = array.array('h')
-    for i in range(len(samples) * 2 // 3):
-        position = i * 1.5
-        low = int(position)
-        high = min(low + 1, len(samples) - 1)
-        out.append(int(samples[low] + (samples[high] - samples[low]) * (position - low)))
-    with wave.open(str(target), 'wb') as wav:
-        wav.setnchannels(1)
-        wav.setsampwidth(2)
-        wav.setframerate(16000)
-        wav.writeframes(out.tobytes())
-
-
-def test_speaks_built_in_voices_and_clones_across_languages(tmp_path):
-    proc = _start(tmp_path)
+@pytest.mark.weights
+@needs_weights
+def test_speaks_three_languages_and_clones(tmp_path):
+    addon = Addon(tmp_path, timeout=3600)
     try:
-        hello = json.loads(proc.stdout.readline())
-        assert hello['type'] == 'hello' and hello['capabilities'][0]['voice_clone'] is True
-
-        english = ('Look, we have to follow our passions. You have your robotics, '
-                   'and I just want to be awesome in space, by the 3rd of May.')
-        out = tmp_path / 'out' / 'en.wav'
-        frame, progress = _say(proc, 'r1', out, text=english, voice='Bruno', language='en-US', seed=3)
-        assert frame['type'] == 'result', frame
-        assert frame['data']['sample_rate'] == 24000 and frame['data']['voice'] == 'Bruno'
-        assert _check_wav(out, 4.0) == pytest.approx(frame['data']['duration_sec'], abs=0.01)
-        assert progress[-1]['value'] == 1.0
-
-        frame, _ = _say(proc, 'r2', tmp_path / 'out' / 'pt.wav', text='Bom dia. Tudo bem com você?',
-                        voice=voices.DEFAULT_VOICE['pt'], language='pt-BR')
-        assert frame['type'] == 'result', frame
-        _check_wav(tmp_path / 'out' / 'pt.wav', 1.0)
-
-        # Text beyond Latin-1, into a folder whose name is not ASCII: on Windows
-        # both reach kitten-tts only through its UTF-8 code page.
-        chinese = tmp_path / 'saída 声音' / 'zh.wav'
-        frame, _ = _say(proc, 'r2b', chinese, text='你好，今天天气很好。', voice=voices.DEFAULT_VOICE['zh'], language='zh-Hans')
-        assert frame['type'] == 'result', frame
-        _check_wav(chinese, 1.0)
-
-        reference = tmp_path / 'reference.wav'
-        _to_16k(out, reference)
-        portuguese = 'Estou apavorado! Tenho pesadelos que estou sendo perseguido.'
-        frame, progress = _say(proc, 'r3', tmp_path / 'out' / 'clone.wav', text=portuguese,
-                               voice=voices.CLONE, language='pt', voice_ref_audio=str(reference),
-                               voice_ref_text=english, seed=7)
-        assert frame['type'] == 'result', frame
-        assert any("speaker's voice" in p['message'] for p in progress)
-        _check_wav(tmp_path / 'out' / 'clone.wav', 1.5)
-
-        # Without a transcript, the timbre alone; the prepared voice is reused.
-        frame, progress = _say(proc, 'r4', tmp_path / 'out' / 'timbre.wav', text=portuguese,
-                               voice=voices.CLONE, language='pt', voice_ref_audio=str(reference), seed=7)
-        assert frame['type'] == 'result', frame
-        assert not any('Downloading' in p['message'] for p in progress)
-        _check_wav(tmp_path / 'out' / 'timbre.wav', 1.5)
+        addon.read()
+        lines = [('Bruno', 'en', 'The door was already open when I got here, so I walked in.'),
+                 ('Portuguese', 'pt-BR', 'O tempo está bom hoje, e nós vamos para a praia.'),
+                 ('ChineseNewsCctv', 'zh', '今天天气很好，我们去海边吧。')]
+        for index, (voice, language, text) in enumerate(lines):
+            out = tmp_path / f'{index}.wav'
+            addon.send({'id': str(index), 'type': 'tts.synthesize', 'params': {
+                'text': text, 'voice': voice, 'language': language, 'seed': 5, 'output_path': str(out)}})
+            result = addon.until_terminal(str(index))
+            assert result['type'] == 'result', (voice, result)
+            assert 1.0 < _seconds(out) < 12, voice
+        clone = tmp_path / 'clone.wav'
+        reference = tmp_path / 'ref.wav'
+        with wave.open(str(tmp_path / '0.wav')) as line:
+            data = line.readframes(line.getnframes())
+        with wave.open(str(reference), 'wb') as clip:  # 24 kHz, which the add-on converts with ffmpeg if needed
+            clip.setnchannels(1)
+            clip.setsampwidth(2)
+            clip.setframerate(24000)
+            clip.writeframes(data)
+        addon.send({'id': 'c', 'type': 'tts.synthesize', 'params': {
+            'text': 'This is a different sentence in the same voice.', 'voice': 'kittentts-clone',
+            'language': 'en', 'seed': 5, 'output_path': str(clone), 'voice_ref_audio': str(reference),
+            'voice_ref_text': lines[0][2]}})
+        result = addon.until_terminal('c')
+        assert result['type'] == 'result', result
+        assert _seconds(clone) > 1.0
+        addon.send({'id': 'd', 'type': 'tts.synthesize', 'params': {
+            'text': 'No transcript.', 'voice': 'kittentts-clone', 'language': 'en',
+            'output_path': str(tmp_path / 'd.wav'), 'voice_ref_audio': str(reference)}})
+        error = addon.until_terminal('d')
+        assert error['code'] == 'bad_params' and 'transcript' in error['message']
     finally:
-        proc.stdin.close()
-        proc.wait(timeout=30)
-        proc.stdout.close()
-        # The add-on's log, so a failure in CI says what kitten-tts did.
-        sys.stderr.write(proc.stderr.read().decode('utf-8', 'replace')[-20000:])
-        proc.stderr.close()
+        assert addon.close() == 0
+
+
+@pytest.mark.weights
+@needs_weights
+def test_cancel_drops_a_line(tmp_path):
+    addon = Addon(tmp_path, timeout=3600)
+    try:
+        addon.read()
+        cancelled = []
+
+        def on_progress(frame):
+            if not cancelled:
+                cancelled.append(frame.get('message'))
+                addon.send({'type': 'cancel', 'target': 'a'})
+
+        addon.send({'id': 'a', 'type': 'tts.synthesize', 'params': {
+            'text': 'This line is cancelled before it is written.', 'voice': 'Bruno', 'language': 'en',
+            'output_path': str(tmp_path / 'a.wav')}})
+        error = addon.until_terminal('a', on_progress)
+        assert cancelled and error['type'] == 'error' and error['code'] == 'cancelled'
+        assert not (tmp_path / 'a.wav').exists()
+    finally:
+        assert addon.close() == 0

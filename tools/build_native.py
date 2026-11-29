@@ -1,326 +1,414 @@
-#!/usr/bin/env python3
-"""Build kitten-tts and kitten-ref, and gather what they need into build/assets/.
+"""Build audio.cpp's C library for KittenTTS 2 and put it into build/assets/audiocpp/.
 
 Copyright 2026 Subtitld contributors
 SPDX-License-Identifier: Apache-2.0
 
-kitten-tts is KittenML's C++ runtime for KittenTTS 2 (the kitten-tts-2-cpp
-fork of llama.cpp, MIT), built at the commit pinned below. kitten-ref is this
-add-on's clone-reference prep tool (native/). Both link LibTorch, taken from
-the CPU torch wheel installed in the Python running this script; the wheel's
-own licence and third-party notices ship with it.
+The add-on calls audio.cpp's C ABI (include/audiocpp.h) through ctypes. This
+script checks out 0xShug0/audio.cpp at a pinned commit, builds its C library
+with only the KittenTTS 2 family (kitten_tts2, with the Chatterbox S3 code it
+shares) compiled in, and collects:
 
-    python tools/build_native.py            # needs git, cmake, a C++20 compiler, torch==TORCH_VERSION
+- build/assets/audiocpp/: the C library. On Linux and Windows, ggml beside it
+  (libggml.so.0 and libggml-base.so.0; ggml.dll and ggml-base.dll) and one
+  ggml CPU backend per x86-64 instruction set (libggml-cpu-*.so,
+  ggml-cpu-*.dll), of which ggml loads the best the processor runs; each
+  library finds the others in its own folder. On macOS one library,
+  libaudiocpp.0.dylib, with ggml, its CPU backend for Apple Silicon and its
+  Metal backend (the shaders embedded) linked in.
+- build/assets/audiocpp/audiocpp.h: the header the ctypes bindings follow.
+- build/assets/native.json: where it all came from, and each file's SHA-256.
+- build/licences/audiocpp/: the licences of what the libraries compile in.
 
-Output, all of it copied into the frozen add-on:
+audio.cpp is built unmodified, except on Haiku (tools/patches/haiku/, see
+below).
 
-    build/assets/kitten-tts[.exe], kitten-ref[.exe]
-    build/assets/lib/            LibTorch (beside the programs on Windows)
-    build/assets/text-data/en/   the English text normalizer's grammars
-    build/assets/licences/       notices harvested from the sources and the wheel
+The model specs are compiled into the library (AUDIOCPP_DEPLOYMENT_BUILD), so
+no data files travel with it. ggml runs on its own thread pool, without
+OpenMP: as fast as with it on an i7-13700T, and no libgomp to ship.
 
-The llama.cpp parts are linked statically. ggml is built for a fixed baseline,
-not for the build machine: x86-64 needs AVX2, FMA and F16C (as Pocket TTS), Apple
-Silicon gets dotprod and fp16. ggml's own OpenMP is off, so LibTorch's runtime
-is the only one in the process.
+Linux builds run in the AlmaLinux 8 container (tools/build_native_linux.sh),
+so the libraries load on glibc 2.28. macOS builds are for Apple Silicon and
+macOS 13.3 or newer, like the other add-ons. Windows builds need Visual
+Studio's C++ tools, and link Microsoft's C runtime statically, so no
+runtime DLL has to be on the user's machine. Haiku builds run on Haiku,
+against the system's libroot and libstdc++ (on every install), with the same
+libraries as on Linux; tools/patches/haiku/ holds what audio.cpp needs there.
+
+    python tools/build_native.py [--jobs N]
 """
 
-from __future__ import annotations
-
 import argparse
+import hashlib
+import json
 import os
-import platform
 import re
 import shutil
-import struct
 import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-BUILD = REPO_ROOT / 'build'
+ROOT = Path(__file__).resolve().parent.parent
+BUILD = ROOT / 'build'
 ASSETS = BUILD / 'assets'
+RUNTIME = ASSETS / 'audiocpp'
+LICENCES = BUILD / 'licences' / 'audiocpp'
+SRC = BUILD / 'audiocpp-src'
+NATIVE_BUILD = BUILD / 'native'
+PATCHES = []
 
-KITTEN_TTS_REPO = 'https://github.com/KittenML/kitten-tts-2-cpp'
-KITTEN_TTS_COMMIT = '2b9912e72245f5597c664d2be44a6e7ba0a3f293'
-TORCH_VERSION = '2.14.1'
+REPO = 'https://github.com/0xShug0/audio.cpp'
+VERSION = '0.9.5'
+COMMIT = '61c7838baf1f7f34769b5b7bd369c0d78edf9535'  # tag v0.9.5, 2026-11-14
+
+CMAKE_OPTIONS = [
+    '-DAUDIOCPP_MODEL_SET=custom',
+    '-DAUDIOCPP_MODELS=kitten_tts2',
+    '-DAUDIOCPP_BUILD_C_API=ON',
+    '-DAUDIOCPP_DEPLOYMENT_BUILD=ON',
+    f'-DAUDIOCPP_VERSION={VERSION}',
+    '-DENGINE_ENABLE_NATIVE_CPU=OFF',
+    '-DENGINE_ENABLE_OPENMP=OFF',
+    '-DGGML_OPENMP=OFF',
+]
+LINUX_OPTIONS = ['-DENGINE_ENABLE_CPU_ALL_VARIANTS=ON']
+WINDOWS_OPTIONS = ['-A', 'x64', '-DENGINE_ENABLE_CPU_ALL_VARIANTS=ON',
+                   '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded', '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW']
+MACOS_OPTIONS = ['-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_OSX_ARCHITECTURES=arm64',
+                 '-DCMAKE_OSX_DEPLOYMENT_TARGET=13.3', '-DENGINE_ENABLE_METAL=ON',
+                 '-DGGML_METAL_EMBED_LIBRARY=ON']
+MACOS_MIN = (13, 3)
+
+# The file the add-on loads, by platform.
+ENTRY = {'linux': 'libaudiocpp.so.0', 'macos': 'libaudiocpp.0.dylib', 'windows': 'audiocpp.dll',
+         'haiku': 'libaudiocpp.so.0'}
+
+# The library files to ship, by the name they are loaded under (their SONAME).
+LINUX_LIBRARIES = {
+    'libaudiocpp.so.0': 'libaudiocpp.so.0.1.0',
+    'libggml.so.0': 'libggml.so.0.12.0',
+    'libggml-base.so.0': 'libggml-base.so.0.12.0',
+}
+
+# Libraries every Linux desktop has; the build may link nothing else dynamically.
+LINUX_SYSTEM = {
+    'libc.so.6', 'libm.so.6', 'libdl.so.2', 'libpthread.so.0', 'librt.so.1',
+    'ld-linux-x86-64.so.2', 'libstdc++.so.6', 'libgcc_s.so.1',
+}
+# Haiku: libroot is its C library; libstdc++ and libgcc_s come with every
+# install (gcc_syslibs), and libnetwork holds the sockets.
+HAIKU_SYSTEM = {'libroot.so', 'libstdc++.so.6', 'libgcc_s.so.1', 'libnetwork.so', 'libbsd.so'}
+# The newest symbol version each AlmaLinux 8 (glibc 2.28, GCC 8) library provides.
+LINUX_CEILINGS = {'GLIBC': (2, 28), 'GLIBCXX': (3, 4, 25), 'CXXABI': (1, 3, 11), 'GCC': (8, 0, 0)}
+
+# Third-party code the libraries compile in, and its licence files in the
+# audio.cpp tree. Code from anything in UNEXPECTED stops the build (see
+# check_vendored) until it has an entry here.
+VENDORED = {
+    'ggml': ['external/ggml/LICENSE'],
+    'cJSON': ['external/cJSON/LICENSE'],
+    'libyaml': ['external/libyaml/License'],
+    # llama.cpp's BPE tokenizer, for Qwen3's vocabulary. audio.cpp's tree
+    # carries no licence for it, so the add-on supplies llama.cpp's.
+    'llama-tokenizer': [ROOT / 'tools' / 'licences' / 'llama-tokenizer' / 'LICENSE',
+                        ROOT / 'tools' / 'licences' / 'llama-tokenizer' / 'SOURCE.txt'],
+}
+UNEXPECTED = {
+    'sentencepiece': r'sentencepiece::',
+    'protobuf-lite': r'google::protobuf::',
+    'utf8proc': r'\b_?utf8proc_',
+    'lz4': r'\b_?LZ4_',
+    'cpp-httplib': r'httplib::',
+    # eSpeak NG's own API (espeak_Initialize, espeak_ng_InitializePath), not
+    # audio.cpp's adapter for it (espeak_raw, pack_espeak_data), which loads a
+    # library at run time that the add-on never hands it.
+    'eSpeak NG (GPL)': r'\b_?espeak_(ng_)?[A-Z]',
+}
 
 
-def run(cmd: list[str], cwd: Path | None = None) -> None:
+def run(cmd, cwd=None, env=None):
     print('+', ' '.join(str(c) for c in cmd), flush=True)
-    subprocess.run([str(c) for c in cmd], cwd=cwd, check=True)
+    subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, check=True)
 
 
-def exe(name: str) -> str:
-    return name + ('.exe' if sys.platform == 'win32' else '')
+def output(cmd, cwd=None):
+    env = dict(os.environ, LC_ALL='C')
+    return subprocess.run([str(c) for c in cmd], cwd=cwd, env=env, check=True,
+                          capture_output=True, text=True).stdout
 
 
-# ---------------------------------------------------------------------------
-# Sources
-# ---------------------------------------------------------------------------
-PATCHES = sorted((REPO_ROOT / 'native' / 'patches').glob('*.patch'))
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def checkout(source: Path) -> None:
-    """kitten-tts-2-cpp at KITTEN_TTS_COMMIT, with the normalizer submodule and native/patches/."""
-    if not (source / '.git').exists():
-        source.mkdir(parents=True, exist_ok=True)
-        run(['git', 'init', '-q'], cwd=source)
-        run(['git', 'remote', 'add', 'origin', KITTEN_TTS_REPO], cwd=source)
-    head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=source, capture_output=True, text=True).stdout.strip()
-    if head != KITTEN_TTS_COMMIT:
-        run(['git', 'fetch', '-q', '--depth', '1', 'origin', KITTEN_TTS_COMMIT], cwd=source)
-        run(['git', 'checkout', '-q', '--force', KITTEN_TTS_COMMIT], cwd=source)
-    run(['git', 'submodule', 'update', '--init', '--depth', '1', 'vendor/kitten-text-processing'], cwd=source)
-    run(['git', 'reset', '-q', '--hard'], cwd=source)
+def fresh(path):
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True)
+
+
+GIT = ['git', '-c', 'core.autocrlf=false', '-c', 'core.eol=lf']
+
+
+def platform_patches(platform):
+    """tools/patches/<platform>/*.patch, in order: what audio.cpp needs to build there."""
+    return sorted((ROOT / 'tools' / 'patches' / platform).glob('*.patch'))
+
+
+def checkout():
+    """The pinned commit, shallow, with PATCHES applied. Its one submodule (web front ends) isn't needed."""
+    if not (SRC / '.git').exists():
+        SRC.mkdir(parents=True, exist_ok=True)
+        run([*GIT, 'init', '-q'], cwd=SRC)
+        run([*GIT, 'remote', 'add', 'origin', REPO + '.git'], cwd=SRC)
+    head = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=SRC, capture_output=True, text=True).stdout.strip()
+    if head != COMMIT:
+        run([*GIT, 'fetch', '-q', '--depth', '1', 'origin', COMMIT], cwd=SRC)
+    run([*GIT, 'checkout', '-q', '--force', COMMIT], cwd=SRC)
+    run([*GIT, 'clean', '-q', '-fd'], cwd=SRC)
     for patch in PATCHES:
-        run(['git', 'apply', '--whitespace=nowarn', patch], cwd=source)
+        run([*GIT, 'apply', '--whitespace=nowarn', patch], cwd=SRC)
 
 
-def torch_dirs() -> tuple[Path, Path, str]:
-    import torch  # noqa: PLC0415 — only the build needs it
-    version = torch.__version__.split('+')[0]
-    if version != TORCH_VERSION:
-        raise SystemExit(f'FATAL: torch {torch.__version__} is installed; this build pins {TORCH_VERSION} '
-                         f'(ref_encoder.pt and the decoder are TorchScript, read by this LibTorch)')
-    package = Path(torch.__file__).resolve().parent
-    return package / 'lib', Path(torch.utils.cmake_prefix_path), torch.__version__
+def build(platform, jobs):
+    configure = ['cmake', '-S', SRC, '-B', NATIVE_BUILD, *CMAKE_OPTIONS]
+    configure += {'linux': ['-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', *LINUX_OPTIONS],
+                  'haiku': ['-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', *LINUX_OPTIONS],
+                  'windows': WINDOWS_OPTIONS, 'macos': MACOS_OPTIONS}[platform]
+    run(configure)
+    run(['cmake', '--build', NATIVE_BUILD, '--config', 'Release', '--parallel', str(jobs), '--target', 'audiocpp'])
+    return NATIVE_BUILD
 
 
-def cpu_flags() -> list[str]:
-    override = os.environ.get('KITTENTTS_GGML_FLAGS')  # for trying other baselines
-    if override is not None:
-        return override.split()
-    machine = platform.machine().lower()
-    if machine in ('x86_64', 'amd64'):
-        return ['-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_FMA=ON', '-DGGML_F16C=ON',
-                '-DGGML_AVX512=OFF', '-DGGML_AMX_TILE=OFF', '-DGGML_AMX_INT8=OFF']
-    if machine in ('arm64', 'aarch64') and sys.platform == 'darwin':
-        return ['-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16']
-    return []
+def built_files(built, pattern):
+    """Files under the build tree matching `pattern`, outside CMake's own folders."""
+    return sorted(p for p in built.rglob(pattern)
+                  if p.is_file() and not p.is_symlink() and 'CMakeFiles' not in p.parts)
 
 
-def rpath_flags() -> list[str]:
-    if sys.platform == 'darwin':
-        rpath = '@loader_path/lib'
-    elif sys.platform.startswith('linux'):
-        rpath = '$ORIGIN/lib'
-    else:
-        return []
-    return [f'-DCMAKE_INSTALL_RPATH={rpath}', '-DCMAKE_BUILD_WITH_INSTALL_RPATH=ON',
-            '-DCMAKE_INSTALL_RPATH_USE_LINK_PATH=OFF']
+def collect_linux(built):
+    built = built / 'bin'
+    fresh(RUNTIME)
+    for name, real in LINUX_LIBRARIES.items():
+        if not (built / real).is_file():
+            sys.exit(f'FATAL: the build made no {real} in {built}')
+        shutil.copyfile(built / real, RUNTIME / name)
+    variants = sorted(built.glob('libggml-cpu-*.so'))
+    if not variants:
+        sys.exit(f'FATAL: no ggml CPU backends in {built}')
+    for variant in variants:
+        shutil.copyfile(variant, RUNTIME / variant.name)
+    shutil.copyfile(SRC / 'include' / 'audiocpp.h', RUNTIME / 'audiocpp.h')
 
 
-def common_flags(prefix: Path) -> list[str]:
-    flags = ['-DCMAKE_BUILD_TYPE=Release', f'-DCMAKE_PREFIX_PATH={prefix}']
-    if sys.platform == 'darwin':
-        flags.append('-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0')
-    if sys.platform == 'win32':
-        # UTF-8 as the process code page: the text and the paths arrive intact
-        # (native/utf8.manifest).
-        manifest = (REPO_ROOT / 'native' / 'utf8.manifest').as_posix()
-        flags.append(f'-DCMAKE_EXE_LINKER_FLAGS=/MANIFEST:EMBED /MANIFESTINPUT:{manifest}')
-    return flags + rpath_flags()
+def collect_macos(built):
+    """libaudiocpp.0.dylib: ggml is linked in, so it is the only library."""
+    fresh(RUNTIME)
+    found = built_files(built, 'libaudiocpp*.dylib')
+    if len(found) != 1:
+        sys.exit(f'FATAL: expected one libaudiocpp dylib in {built}, found {[str(p) for p in found]}')
+    shutil.copyfile(found[0], RUNTIME / ENTRY['macos'])
+    stray = built_files(built, 'libggml*.dylib')
+    if stray:
+        sys.exit(f'FATAL: ggml was built as separate libraries ({stray[0].name}); it should be linked in')
+    shutil.copyfile(SRC / 'include' / 'audiocpp.h', RUNTIME / 'audiocpp.h')
 
 
-def build(source: Path, prefix: Path, jobs: int) -> tuple[Path, Path]:
-    fork_build = BUILD / 'kitten-tts-build'
-    run(['cmake', '-S', source, '-B', fork_build, *common_flags(prefix),
-         '-DCMAKE_CXX_STANDARD=20', '-DCMAKE_CXX_STANDARD_REQUIRED=ON',
-         '-DBUILD_SHARED_LIBS=OFF', '-DGGML_NATIVE=OFF', '-DGGML_OPENMP=OFF',
-         '-DGGML_CUDA=OFF', '-DGGML_METAL=OFF', '-DGGML_BLAS=OFF', '-DGGML_VULKAN=OFF',
-         '-DLLAMA_BUILD_KITTEN_TTS=ON', '-DLLAMA_BUILD_SERVER=OFF', '-DLLAMA_BUILD_TESTS=OFF',
-         '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_CURL=OFF', f'-DPython3_EXECUTABLE={sys.executable}',
-         *cpu_flags(),
-         *(['-DCMAKE_CXX_FLAGS=/EHsc /utf-8'] if sys.platform == 'win32' else [])])
-    run(['cmake', '--build', fork_build, '--config', 'Release', '--target', 'kitten-tts', '-j', str(jobs)])
-
-    ref_build = BUILD / 'kitten-ref-build'
-    run(['cmake', '-S', REPO_ROOT / 'native', '-B', ref_build, *common_flags(prefix),
-         f'-DKITTEN_TTS_SOURCE={source}'])
-    run(['cmake', '--build', ref_build, '--config', 'Release', '-j', str(jobs)])
-
-    def found(tree: Path, name: str) -> Path:
-        hits = [p for p in tree.rglob(exe(name)) if p.is_file() and 'CMakeFiles' not in p.parts]
-        if not hits:
-            raise SystemExit(f'FATAL: {exe(name)} was not built under {tree}')
-        return hits[0]
-
-    return found(fork_build, 'kitten-tts'), found(ref_build, 'kitten-ref')
+def collect_windows(built):
+    """audiocpp.dll, ggml.dll, ggml-base.dll and the ggml-cpu-*.dll backends."""
+    fresh(RUNTIME)
+    names = ['audiocpp.dll', 'ggml.dll', 'ggml-base.dll']
+    for name in names:
+        found = built_files(built, name)
+        if len(found) != 1:
+            sys.exit(f'FATAL: expected one {name} in {built}, found {[str(p) for p in found]}')
+        shutil.copyfile(found[0], RUNTIME / name)
+    variants = built_files(built, 'ggml-cpu-*.dll')
+    if not variants:
+        sys.exit(f'FATAL: no ggml CPU backends in {built}')
+    for variant in variants:
+        shutil.copyfile(variant, RUNTIME / variant.name)
+    shutil.copyfile(SRC / 'include' / 'audiocpp.h', RUNTIME / 'audiocpp.h')
 
 
-# ---------------------------------------------------------------------------
-# Which LibTorch libraries the programs load
-# ---------------------------------------------------------------------------
-def _elf_needed(path: Path) -> list[str]:
-    out = subprocess.run(['readelf', '-d', str(path)], capture_output=True, text=True, check=True,
-                         env={**os.environ, 'LC_ALL': 'C'}).stdout
-    return re.findall(r'\(NEEDED\).*\[(.+?)\]', out)
+# ---- Linux: refuse anything AlmaLinux 8 couldn't load ---------------------
+
+def needed(lib):
+    return re.findall(r'\(NEEDED\)\s+Shared library: \[([^\]]+)\]', output(['readelf', '-d', lib]))
 
 
-def _macho_needed(path: Path) -> list[str]:
-    out = subprocess.run(['otool', '-L', str(path)], capture_output=True, text=True, check=True).stdout
-    return [Path(line.strip().split(' ')[0]).name for line in out.splitlines()[1:] if line.strip()]
-
-
-def _pe_needed(path: Path) -> list[str]:
-    """DLL names in a PE file's import table (and its delay-load table)."""
-    data = path.read_bytes()
-    pe = struct.unpack_from('<I', data, 0x3C)[0]
-    sections_count = struct.unpack_from('<H', data, pe + 6)[0]
-    optional_size = struct.unpack_from('<H', data, pe + 20)[0]
-    optional = pe + 24
-    magic = struct.unpack_from('<H', data, optional)[0]
-    directories = optional + (112 if magic == 0x20B else 96)
-    sections = []
-    for i in range(sections_count):
-        base = optional + optional_size + 40 * i
-        vsize, vaddr, rsize, raddr = struct.unpack_from('<IIII', data, base + 8)
-        sections.append((vaddr, max(vsize, rsize), raddr))
-
-    def offset(rva: int) -> int:
-        for vaddr, size, raddr in sections:
-            if vaddr <= rva < vaddr + size:
-                return rva - vaddr + raddr
-        raise ValueError(f'RVA {rva:#x} is outside every section of {path}')
-
-    def cstring(rva: int) -> str:
-        start = offset(rva)
-        return data[start:data.index(b'\0', start)].decode('ascii')
-
-    names = []
-    for index, stride, name_at in ((1, 20, 12), (13, 32, 4)):  # imports, delay imports
-        rva, size = struct.unpack_from('<II', data, directories + 8 * index)
-        if not rva or not size:
+def version_needs(lib):
+    needs, current = {}, None
+    for line in output(['readelf', '-V', '--wide', lib]).splitlines():
+        m = re.search(r'File: (\S+)', line)
+        if m:
+            current = needs.setdefault(m.group(1), [])
             continue
-        entry = offset(rva)
-        while True:
-            name_rva = struct.unpack_from('<I', data, entry + name_at)[0]
-            if not name_rva:
-                break
-            names.append(cstring(name_rva))
-            entry += stride
-    return names
+        m = re.search(r'Name: (\S+)', line)
+        if m and current is not None:
+            current.append(m.group(1))
+    return needs
 
 
-def needed(path: Path) -> list[str]:
-    if sys.platform == 'win32':
-        return _pe_needed(path)
-    if sys.platform == 'darwin':
-        return _macho_needed(path)
-    return _elf_needed(path)
+def check_linux():
+    shipped = {p.name for p in RUNTIME.glob('*.so*')}
+    problems = []
+    for lib in sorted(RUNTIME.glob('*.so*')):
+        problems += [f'{lib.name} needs {dep}, which is neither shipped nor a system library'
+                     for dep in needed(lib) if dep not in LINUX_SYSTEM | shipped]
+        for dep, versions in version_needs(lib).items():
+            for version in versions:
+                m = re.fullmatch(r'([A-Z]+)_([0-9.]+)', version)
+                if not m or m.group(1) not in LINUX_CEILINGS:
+                    continue
+                if tuple(int(x) for x in m.group(2).split('.')) > LINUX_CEILINGS[m.group(1)]:
+                    problems.append(f'{lib.name} needs {version} from {dep}')
+        runpath = re.findall(r'\((?:RUNPATH|RPATH)\)\s+Library (?:runpath|rpath): \[([^\]]+)\]',
+                             output(['readelf', '-d', lib]))
+        if runpath != ['$ORIGIN']:
+            problems.append(f'{lib.name} has runpath {runpath}, not $ORIGIN')
+    exported = [line.split()[-1] for line in output(['nm', '-D', '--defined-only', RUNTIME / 'libaudiocpp.so.0']).splitlines()
+                if ' T ' in line and not line.split()[-1].startswith('audiocpp_')]
+    if exported:
+        problems.append(f'libaudiocpp.so.0 exports more than audiocpp_*: {exported[:5]}')
+    if problems:
+        sys.exit('not loadable on glibc 2.28 / GCC 8:\n  ' + '\n  '.join(sorted(set(problems))))
+    print('the libraries load on glibc 2.28 with the GCC 8 runtime, from one folder; libaudiocpp exports only audiocpp_*')
 
 
-MSVC_RUNTIME = re.compile(r'^(vcruntime140(_1|_threads)?|msvcp140(_\w+)?|vcomp140|concrt140)\.dll$', re.I)
+# ---- Haiku: only the system's libraries, and each other from one folder ---
+
+def check_haiku():
+    shipped = {p.name for p in RUNTIME.glob('*.so*')}
+    problems = []
+    for lib in sorted(RUNTIME.glob('*.so*')):
+        problems += [f'{lib.name} needs {dep}, which is neither shipped nor a system library'
+                     for dep in needed(lib) if dep not in HAIKU_SYSTEM | shipped]
+        runpath = re.findall(r'\((?:RUNPATH|RPATH)\)\s+Library (?:runpath|rpath): \[([^\]]+)\]',
+                             output(['readelf', '-d', lib]))
+        if runpath != ['$ORIGIN']:
+            problems.append(f'{lib.name} has runpath {runpath}, not $ORIGIN')
+    if problems:
+        sys.exit('not loadable on Haiku:\n  ' + '\n  '.join(sorted(set(problems))))
+    print('the libraries need only Haiku system libraries, and find each other in their own folder')
 
 
-def torch_closure(programs: list[Path], torch_lib: Path) -> list[Path]:
-    """The libraries from torch/lib the programs load, directly or not.
+# ---- macOS: refuse anything a Mac with macOS 13.3 couldn't load -----------
 
-    On Windows also the Visual C++ runtime they load, from the system folder:
-    a Windows without the VC++ redistributable installed has none of it.
+def check_macos():
+    lib = RUNTIME / ENTRY['macos']
+    problems = []
+    for line in output(['otool', '-L', lib]).splitlines()[1:]:
+        dep = line.strip().split(' (', 1)[0]
+        if dep.startswith(('/usr/lib/', '/System/Library/')) or dep.endswith('/' + ENTRY['macos']):
+            continue
+        problems.append(f'{lib.name} needs {dep}, which is neither shipped nor part of macOS')
+    minos = re.findall(r'^\s*minos (\d+)\.(\d+)', output(['otool', '-l', lib]), re.M)
+    if not minos:
+        problems.append(f'{lib.name} carries no minimum macOS version')
+    for major, minor in minos:
+        if (int(major), int(minor)) > MACOS_MIN:
+            problems.append(f'{lib.name} needs macOS {major}.{minor}')
+    exported = [line.split()[-1] for line in output(['nm', '-gU', lib]).splitlines()
+                if line.split() and not line.split()[-1].startswith('_audiocpp_')]
+    if exported:
+        problems.append(f'{lib.name} exports more than audiocpp_*: {exported[:5]}')
+    if 'arm64' not in output(['lipo', '-archs', lib]):
+        problems.append(f'{lib.name} is not built for Apple Silicon')
+    if problems:
+        sys.exit('not loadable on macOS 13.3:\n  ' + '\n  '.join(problems))
+    print(f'{lib.name} loads on macOS {MACOS_MIN[0]}.{MACOS_MIN[1]} and newer, on Apple Silicon; it exports only audiocpp_*')
+
+
+# ---- Windows: only system DLLs, no C runtime DLL --------------------------
+
+def _pe_imports(path):
+    import pefile  # PyInstaller's own dependency on Windows
+    pe = pefile.PE(str(path), fast_load=True)
+    pe.parse_data_directories([pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_IMPORT']])
+    return [entry.dll.decode() for entry in getattr(pe, 'DIRECTORY_ENTRY_IMPORT', [])]
+
+
+def check_windows():
+    shipped = {p.name.lower() for p in RUNTIME.glob('*.dll')}
+    problems = []
+    for lib in sorted(RUNTIME.glob('*.dll')):
+        for dep in _pe_imports(lib):
+            low = dep.lower()
+            if low in shipped:
+                continue
+            if re.match(r'(msvcp|vcruntime|vcomp|concrt)\d+', low) or low.startswith('api-ms-win-crt-'):
+                problems.append(f'{lib.name} needs {dep}: the C runtime should be linked in statically')
+            elif not (low.startswith('api-ms-win-') or low in WINDOWS_SYSTEM):
+                problems.append(f'{lib.name} needs {dep}, which is neither shipped nor a system DLL')
+    if problems:
+        sys.exit('not loadable on a bare Windows:\n  ' + '\n  '.join(sorted(set(problems))))
+    print('the DLLs need only Windows system DLLs, and find each other in their own folder')
+
+
+WINDOWS_SYSTEM = {'kernel32.dll', 'user32.dll', 'advapi32.dll', 'shell32.dll', 'ole32.dll', 'oleaut32.dll',
+                  'ws2_32.dll', 'bcrypt.dll', 'ntdll.dll', 'shlwapi.dll', 'dbghelp.dll', 'psapi.dll',
+                  'version.dll', 'winmm.dll', 'crypt32.dll', 'secur32.dll', 'userenv.dll'}
+
+
+def check_vendored(platform):
+    """Refuse third-party code the licences do not cover, found by its symbols.
+
+    Every library in VENDORED is compiled in from the same sources on each
+    platform, so each one's licence ships everywhere. A DLL keeps no symbols
+    but its exports, so the scan for code new to the build runs on Linux and
+    macOS (where names carry a leading underscore).
     """
-    available = {p.name.lower(): p for p in torch_lib.iterdir() if p.is_file()}
-    if sys.platform == 'win32':
-        system = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32'
-        for dll in system.glob('*.dll'):
-            if MSVC_RUNTIME.match(dll.name) and dll.name.lower() not in available:
-                available[dll.name.lower()] = dll
-    todo, seen = list(programs), set()
-    chosen: list[Path] = []
-    while todo:
-        for name in needed(todo.pop()):
-            hit = available.get(name.lower())
-            if hit is not None and hit.name not in seen:
-                seen.add(hit.name)
-                chosen.append(hit)
-                todo.append(hit)
-    return sorted(chosen)
+    if platform != 'windows':
+        symbols = output(['nm', '-C', RUNTIME / ENTRY[platform]])
+        found = [name for name, pattern in UNEXPECTED.items() if re.search(pattern, symbols)]
+        if found:
+            sys.exit(f'FATAL: {ENTRY[platform]} now compiles in {", ".join(found)}: add its licence to VENDORED')
+    present = list(VENDORED)
+    print('compiled in:', ', '.join(['audio.cpp', *present]))
+    return present
 
 
-# ---------------------------------------------------------------------------
-# Notices
-# ---------------------------------------------------------------------------
-def harvest_licences(source: Path, torch_version: str) -> None:
-    out = ASSETS / 'licences'
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
-    copies = {
-        'kitten-tts-2-cpp/LICENSE': source / 'LICENSE',
-        'kitten-tts-2-cpp/LICENSE-KITTENTTS': source / 'tools/kitten-tts/LICENSE-KITTENTTS',
-        'kitten-tts-2-cpp/AUTHORS': source / 'AUTHORS',
-        'kitten-text-processing/LICENSE': source / 'vendor/kitten-text-processing/LICENSE',
-        'kitten-text-processing/NOTICE': source / 'vendor/kitten-text-processing/NOTICE',
-        'kitten-text-processing/LICENSE-SACREMOSES': source / 'vendor/kitten-text-processing/LICENSE-SACREMOSES',
-        'nlohmann-json/LICENSE': source / 'licenses/LICENSE-jsonhpp',
-    }
-    for target, origin in copies.items():
-        if not origin.is_file():
-            raise SystemExit(f'FATAL: {origin} is missing; check the notices for this kitten-tts-2-cpp commit')
-        (out / target).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(origin, out / target)
-    (out / 'kitten-tts-2-cpp' / 'SOURCE.txt').write_text(
-        f'kitten-tts and kitten-ref were built from {KITTEN_TTS_REPO} at {KITTEN_TTS_COMMIT}\n'
-        f'(with its vendor/kitten-text-processing submodule), and from native/ in this\n'
-        f'add-on\'s repository, against LibTorch {torch_version}.\n\n'
-        f'Changed from upstream by this add-on (native/patches/ in its repository):\n'
-        + ''.join(f'  {patch.name}\n' for patch in PATCHES), encoding='utf-8')
+# ---- licences ---------------------------------------------------------------
 
-    from importlib.metadata import distribution  # noqa: PLC0415
-    dist = distribution('torch')
-    torch_out = out / 'pytorch'
-    for entry in dist.files or []:
-        parts = Path(str(entry)).parts
-        if len(parts) >= 2 and parts[0].endswith('.dist-info') and parts[1] == 'licenses':
-            target = torch_out.joinpath(*parts[2:])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(dist.locate_file(entry), target)
-    if not (torch_out / 'LICENSE').is_file():
-        raise SystemExit('FATAL: the torch wheel carries no licenses/LICENSE')
-    (torch_out / 'SOURCE.txt').write_text(
-        f'LibTorch from the torch {torch_version} wheel (CPU) on PyPI / download.pytorch.org.\n'
-        f'LICENSE and third_party/ are the wheel\'s own notices for what it bundles.\n', encoding='utf-8')
+def collect_licences(present):
+    fresh(LICENCES)
+    shutil.copyfile(SRC / 'LICENSE', LICENCES / 'LICENSE')
+    for patch in PATCHES:
+        shutil.copyfile(patch, LICENCES / patch.name)
+    for name in present:
+        folder = LICENCES / 'third_party' / name
+        folder.mkdir(parents=True)
+        for source in VENDORED[name]:
+            source = source if isinstance(source, Path) else SRC / source
+            shutil.copyfile(source, folder / source.name)
 
 
-# ---------------------------------------------------------------------------
-def main(argv: list[str]) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--source', type=Path, default=BUILD / 'kitten-tts-2-cpp')
-    parser.add_argument('--jobs', type=int, default=os.cpu_count() or 4)
-    args = parser.parse_args(argv)
+def main():
+    host = 'haiku' if sys.platform.startswith('haiku') else {'linux': 'linux', 'win32': 'windows',
+                                                               'darwin': 'macos'}[sys.platform]
+    parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    parser.add_argument('--jobs', type=int, default=int(os.environ.get('JOBS', os.cpu_count() or 4)))
+    args = parser.parse_args()
 
-    torch_lib, prefix, torch_version = torch_dirs()
-    checkout(args.source)
-    kitten_tts, kitten_ref = build(args.source, prefix, args.jobs)
+    PATCHES.extend(platform_patches(host))
+    checkout()
+    built = build(host, args.jobs)
+    {'linux': collect_linux, 'haiku': collect_linux, 'macos': collect_macos, 'windows': collect_windows}[host](built)
+    {'linux': check_linux, 'macos': check_macos, 'windows': check_windows, 'haiku': check_haiku}[host]()
+    collect_licences(check_vendored(host))
 
-    if ASSETS.exists():
-        shutil.rmtree(ASSETS)
-    ASSETS.mkdir(parents=True)
-    programs = [ASSETS / kitten_tts.name, ASSETS / kitten_ref.name]
-    shutil.copy2(kitten_tts, programs[0])
-    shutil.copy2(kitten_ref, programs[1])
-    lib_dir = ASSETS if sys.platform == 'win32' else ASSETS / 'lib'  # Windows looks beside the .exe
-    lib_dir.mkdir(exist_ok=True)
-    libraries = torch_closure(programs, torch_lib)
-    for library in libraries:
-        shutil.copy2(library, lib_dir / library.name)
-    if not any(lib.name.lower().startswith(('libtorch_cpu', 'torch_cpu')) for lib in libraries):
-        raise SystemExit(f'FATAL: no torch_cpu library among {[lib.name for lib in libraries]}')
-
-    data = next((p for p in (BUILD / 'kitten-tts-build').rglob('data') if (p / 'en' / 'tagger.fst').is_file()), None)
-    if data is None:
-        raise SystemExit('FATAL: the normalizer grammars (text-processing/data/en) were not built')
-    shutil.copytree(data / 'en', ASSETS / 'text-data' / 'en')
-
-    harvest_licences(args.source, torch_version)
-    total = sum(p.stat().st_size for p in ASSETS.rglob('*') if p.is_file())
-    print(f'build/assets: {total / 2**20:.0f} MiB')
-    for path in sorted(ASSETS.rglob('*')):
-        if path.is_file() and 'licences' not in path.parts and 'text-data' not in path.parts:
-            print(f'  {path.relative_to(ASSETS)}  {path.stat().st_size:,}')
-    return 0
+    files = {p.relative_to(ASSETS).as_posix(): sha256(p) for p in sorted(ASSETS.rglob('*')) if p.is_file()}
+    record = {'runtime': f'audio.cpp {VERSION} C API, KittenTTS 2 only', 'repo': REPO, 'commit': COMMIT,
+              'patches': {p.name: sha256(p) for p in PATCHES},
+              'platform': host, 'entry': f'audiocpp/{ENTRY[host]}', 'files': files}
+    (ASSETS / 'native.json').write_text(json.dumps(record, indent=1) + '\n')
+    size = sum(p.stat().st_size for p in RUNTIME.iterdir()) / 2**20
+    print(f'{len(files)} files in {ASSETS}, {size:.1f} MiB of runtime')
 
 
 if __name__ == '__main__':
-    raise SystemExit(main(sys.argv[1:]))
+    main()

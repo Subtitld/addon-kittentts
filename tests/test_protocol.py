@@ -28,11 +28,11 @@ from kittentts_addon import voices  # noqa: E402
 def proc(tmp_path):
     env = dict(os.environ)
     env['PYTHONPATH'] = str(REPO_ROOT)
-    env['KITTENTTS_ASSETS'] = str(tmp_path / 'no-such-assets')
+    env['KITTENTTS_AUDIOCPP_DIR'] = str(tmp_path / 'no-such-runtime')
     env['SUBTITLD_MODELS_DIR'] = str(tmp_path / 'models')
     env['HF_ENDPOINT'] = 'http://127.0.0.1:9'  # nothing listens: no test reaches the network
     for name in list(env):
-        if name.startswith('KITTENTTS_') and name != 'KITTENTTS_ASSETS':
+        if name.startswith('KITTENTTS_') and name != 'KITTENTTS_AUDIOCPP_DIR':
             env.pop(name)
     process = subprocess.Popen([sys.executable, '-m', 'kittentts_addon'], cwd=tmp_path, env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
