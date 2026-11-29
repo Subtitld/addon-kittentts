@@ -1,7 +1,7 @@
 {
   "manifest_version": 1,
   "id": "kittentts",
-  "version": "26.10.1",
+  "version": "26.11.1",
   "display_name": "KittenTTS 2 (offline, voice clone, 16 languages)",
   "summary": "KittenML's KittenTTS 2: speaks 16 languages at 24 kHz in the speaker's own voice, cloned from the video, or in 115 built-in voices, on the CPU. The model, 2.2 GB, downloads on first use. The weights are under the Stellon Labs Community License: commercial use is free only below US$1M a year in revenue or funding, and needs registering with Stellon Labs.",
   "author": "Subtitld",

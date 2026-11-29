@@ -8,6 +8,6 @@ The package exists so the entry point can run both from source
 (`bin/kittentts-addon`).
 """
 
-__version__ = '26.10.1'
+__version__ = '26.11.1'
 ADDON_ID = 'kittentts'
 PROTOCOL_VERSION = 1
