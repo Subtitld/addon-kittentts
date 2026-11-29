@@ -23,7 +23,6 @@
     "tts.synthesize"
   ],
   "compute": "cpu",
-  "accelerators": [],
   "voice_clone": true,
   "languages": [
     "en",
