@@ -43,8 +43,8 @@ LANGUAGE_NAMES = {
 }
 # The voice each language starts with when the host names none: upstream's
 # default for English, the voice named after the language where there is one.
-# Not for Chinese: in a test the voice named Chinese fell into silence on 3
-# lines of 6 (the add-on then retries), the other three Chinese voices on none.
+# Not for Chinese: in a test under 26.10.1 the voice named Chinese fell into
+# silence on 3 lines of 6, the other three Chinese voices on none.
 DEFAULTS = {'en': 'Bruno', 'zh': 'ChineseNewsCctv', 'ja': 'JapaneseTrainConductor', 'ko': 'KoreanNewsAnchor',
             'tr': 'TurkishNewsAnchor', 'nl': 'DutchWeatherPresenter', 'pl': 'PolishNewsAnchor',
             'id': 'IndonesianNewsAnchor'}

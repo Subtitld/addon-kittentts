@@ -67,16 +67,17 @@ them named after the language (Portuguese, Spanish...), which KittenML
 describes as its main voice. KittenML does not say where the voices'
 recordings come from.
 
-Now and then the model falls into silence instead of speaking a line. The
-add-on notices (the line never ends on its own) and tries again with another
-seed, up to three times. In a test of one line in each language with four seeds,
-that happened 3 times in 64: twice with the voice named Chinese, which is why
-Chinese starts with News CCTV instead (no failure in 18 tries), and once in
-Indonesian.
+Chinese starts with the voice News CCTV rather than the one named Chinese: in
+a test under 26.10.1, the voice named Chinese fell into silence on 3 lines of 6,
+and the other three Chinese voices on none.
 
-Text in English is normalized first (numbers, dates, currencies,
-abbreviations: "the 3rd of May" is read "the third of May"). The normalizer is
-English-only, so text in other languages is read as written.
+The model often opens or closes a line with up to a second and a half of near
+silence or a breath. The add-on trims it to a tenth of a second on each side,
+so the speech starts where Subtitld places the line.
+
+Up to 26.10.1, KittenML's runtime normalized English numbers, dates and
+abbreviations before speaking. The add-on now hands the text to audio.cpp as
+written, so write them out in words if they come out wrong.
 
 ## Options
 
